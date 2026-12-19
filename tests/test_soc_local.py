@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.1.2-local")
+        self.assertEqual(cn["version"], "2.1.3-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -1602,6 +1602,12 @@ class TestNvrCameraDiscoveryAndAngle(unittest.TestCase):
 
         self.assertEqual(CAMERA_ZONE_MAP.get("FD-OD-5-8"), "Z5")
         self.assertEqual(cameras_connected("FD-OD-5-8", "FD-OD-1-3"), 0.80)
+        from nvr_cameras import PINNED_ENTRANCE_CAMS
+        from soc_vision_reid import MAIN_ENTRANCE_CAMS
+        self.assertIn("FD-OD-5-7", PINNED_ENTRANCE_CAMS)
+        self.assertIn("FD-OD-5-7", MAIN_ENTRANCE_CAMS)
+        self.assertEqual(CAMERA_ZONE_MAP.get("FD-OD-5-7"), "Z5")
+        self.assertEqual(cameras_connected("FD-OD-5-7", "FD-OD-1-3"), 0.80)
 
     def test_main_entrance_all_zone_hunt_convoy_merge_and_role_learner(self):
         from nvr_cameras import CameraRoleLearner, load_camera_registry, save_camera_registry

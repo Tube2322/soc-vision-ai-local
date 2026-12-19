@@ -294,7 +294,7 @@ CAMERA_ZONE_MAP = {
     "FD-OD-2-1": "Z2", "FD-OD-2-2": "Z2",
     "FD-OD-2-3": "Z2", "FD-OD-2-4": "Z2", "FD-OD-2-5": "Z2",
     "FD-OD-2-6": "Z2", "FD-OD-2-7": "Z2", "FD-OD-2-8": "Z2",
-    "FD-OD-5-2": "Z5", "FD-OD-5-5": "Z5", "FD-OD-5-6": "Z5", "FD-OD-5-8": "Z5",
+    "FD-OD-5-2": "Z5", "FD-OD-5-5": "Z5", "FD-OD-5-6": "Z5", "FD-OD-5-7": "Z5", "FD-OD-5-8": "Z5",
 }
 
 CAMERA_GRAPH = {
@@ -347,7 +347,7 @@ def norm_plate(raw):
     return re.sub(r"[^0-9\u0E00-\u0E7FA-Za-z]", "", str(raw or "").upper())
 
 
-MAIN_ENTRANCE_CAMS = {"FD-OD-5-8"}
+MAIN_ENTRANCE_CAMS = {"FD-OD-5-8", "FD-OD-5-7"}
 
 
 def cameras_connected(cam_a, cam_b):

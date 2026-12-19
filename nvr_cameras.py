@@ -23,6 +23,7 @@ ROLE_LABELS = {
 DEFAULT_CAMERAS = [
     # Main hospital entrance (pinned first priority for plate capture)
     {"id": "FD-OD-5-8", "ch": 33, "role": "plate",  "zone": "ทางเข้าโรงพยาบาล (โซน 5)", "label": ROLE_LABELS["plate"], "roleSource": "known_entrance", "angleNote": "ทางเข้าหลักโรงพยาบาล → จับป้ายทะเบียนด่านแรก", "enabled": True},
+    {"id": "FD-OD-5-7", "ch": 32, "role": "plate",  "zone": "ทางเข้าโรงพยาบาล (โซน 5)", "label": ROLE_LABELS["plate"], "roleSource": "known_entrance", "angleNote": "ทางเข้าต่อเนื่องจาก FD-OD-5-8 → ตรวจรถเข้าด่านแรก", "enabled": True},
     # Plate Capture (3)
     {"id": "FD-OD-1-1", "ch": 1,  "role": "plate",  "zone": "ทางเข้า โซน 1", "label": ROLE_LABELS["plate"],  "roleSource": "known_map", "angleNote": "", "enabled": True},
     {"id": "FD-OD-2-1", "ch": 10, "role": "plate",  "zone": "ทางเข้า โซน 2", "label": ROLE_LABELS["plate"],  "roleSource": "known_map", "angleNote": "", "enabled": True},
@@ -53,7 +54,7 @@ _GENERIC_NAME_RE = re.compile(r"^(ip\s*camera|camera|cam|channel|ch|video\s*inpu
 _INDOOR_KW = ("IN", "DOOR", "LOBBY", "HALL", "STAIR", "WALK", "EXIT", "ENTRANCE", "CORRIDOR", "ROOM", "OPD", "ER", "IPD", "ELEV")
 _PLATE_KW = ("GATE", "BARRIER", "PLATE", "ALPR", "LPR")
 _PARK_KW = ("OD", "PARK", "LOT", "GARAGE")
-PINNED_ENTRANCE_CAMS = {"FD-OD-5-8"}
+PINNED_ENTRANCE_CAMS = {"FD-OD-5-8", "FD-OD-5-7"}
 
 
 def _local_tag(tag):
