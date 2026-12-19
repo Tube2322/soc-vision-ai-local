@@ -1130,7 +1130,8 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
             })
             move_px = ((cx_now - st["last_cx"]) ** 2 + (cy_now - st["last_cy"]) ** 2) ** 0.5
             st["last_cx"], st["last_cy"] = cx_now, cy_now
-            if move_px > 18.0:
+            car_diag = ((box[2] - box[0]) ** 2 + (box[3] - box[1]) ** 2) ** 0.5
+            if move_px > max(6.0, car_diag * 0.04):
                 st["stopped_since"] = sim_ts
             stopped_sec = max(0.0, sim_ts - st["stopped_since"])
             elapsed = sim_ts - st["t0"]
@@ -1276,7 +1277,7 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                 ts_tag = dt_obj.strftime("%Y%m%d_%H%M%S")
                 car_path = ""
                 car_b64 = ""
-                want_car_img = bool(save_images) and not (is_pinned_entrance and mission == "plate_person")
+                want_car_img = bool(save_images) and bool(_norm_plate(plate)) and not (is_pinned_entrance and mission == "plate_person")
                 if want_car_img:
                     car_path = os.path.join(out_dir, f"{ts_tag}_{cam['id']}_id{tid}_car.jpg")
                     cv2.imwrite(car_path, frame)
@@ -1440,7 +1441,10 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                     pst = active_persons.get(ptid)
                     if not pst:
                         continue
-                    ok_spawn, proof_code = check_spawn_at_door(box, st["t0"], stopped_sec, pbox, pst["first_box"], pst["t0"])
+                    ok_spawn, proof_code = check_spawn_at_door(
+                        box, st["t0"], stopped_sec, pbox, pst["first_box"], pst["t0"],
+                        car_stopped_since=st["stopped_since"],
+                    )
                     if ok_spawn:
                         exiting_pbox = pbox
                         exit_proof = proof_code

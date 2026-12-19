@@ -399,20 +399,25 @@ def _box_overlap(a, b, pad=45):
     return not (a[2] + pad < b[0] or b[2] + pad < a[0] or a[3] + pad < b[1] or b[3] + pad < a[1])
 
 
-def check_spawn_at_door(car_box, car_t0, car_stopped_sec, person_box, person_first_box, person_first_ts, pad_now=45, pad_origin=42):
+def check_spawn_at_door(car_box, car_t0, car_stopped_sec, person_box, person_first_box, person_first_ts, pad_now=None, pad_origin=None, car_stopped_since=None):
     """Strict Spawn-at-Door proof:
     Person must currently touch the car's door zone AND have FIRST appeared at/inside
-    the car's door zone after (or near) the car arriving — rejects passersby from sidewalks.
+    the car's door zone after the car stopped/parked — rejects passersby from aisles/sidewalks.
     """
-    if not _box_overlap(car_box, person_box, pad=pad_now):
+    if float(car_stopped_sec) < 2.0:
+        return False, "car_not_parked"
+    if car_stopped_since is not None and float(person_first_ts) < float(car_stopped_since) - 0.5:
+        return False, "passerby_before_stop"
+    car_w = max(1.0, float(car_box[2]) - float(car_box[0]))
+    eff_pad_now = min(22, max(8, int(car_w * 0.14))) if pad_now is None else pad_now
+    eff_pad_origin = min(14, max(4, int(car_w * 0.08))) if pad_origin is None else pad_origin
+    if not _box_overlap(car_box, person_box, pad=eff_pad_now):
         return False, "not_near_car"
-    if not person_first_box or not _box_overlap(car_box, person_first_box, pad=pad_origin):
+    if not person_first_box or not _box_overlap(car_box, person_first_box, pad=eff_pad_origin):
         return False, "passerby_rejected"
     if float(person_first_ts) < float(car_t0) - 1.5:
         return False, "passerby_rejected"
-    if float(car_stopped_sec) >= 2.0:
-        return True, "spawn_at_door_parked"
-    return True, "spawn_at_door"
+    return True, "spawn_at_door_parked"
 
 
 def extract_outfit_thai(frame, pbox, detect_color_fn):
@@ -2286,7 +2291,7 @@ class IncomingVehicleFilter:
             cy = (by1 + by2) * 0.5
             diag = math.hypot(max(1.0, bx2 - bx1), max(1.0, by2 - by1))
             if self.hunt_active:
-                move_thresh = max(22.0, diag * 0.14)
+                move_thresh = max(28.0, diag * 0.18)
                 required_hits = 1
             else:
                 move_thresh = max(36.0, diag * 0.24)

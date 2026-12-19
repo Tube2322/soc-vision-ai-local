@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.1.5-local")
+        self.assertEqual(cn["version"], "2.1.6-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -2378,6 +2378,118 @@ class TestBrainSyncAndVault(unittest.TestCase):
         self.assertTrue(ok1)
         self.assertTrue(ok2)
         self.assertEqual(sent, ["FD-OD-5-8", "FD-OD-1-1"])
+
+    def test_v216_spawn_at_door_rejects_moving_car_and_aisle_guard(self):
+        car_box = (100, 140, 220, 220)  # 120px wide on 640x360 Sub-Stream -> eff_pad_now=16, eff_pad_origin=9
+        # Car still moving (stopped_sec < 2.0) -> rejected
+        ok_mv, code_mv = check_spawn_at_door(
+            car_box, 10.0, 1.2, (200, 135, 232, 215), (200, 135, 232, 215), 14.0, car_stopped_since=12.8
+        )
+        self.assertFalse(ok_mv)
+        self.assertEqual(code_mv, "car_not_parked")
+
+        # Person already walking in aisle before car stopped -> rejected
+        ok_bef, code_bef = check_spawn_at_door(
+            car_box, 10.0, 3.0, (200, 135, 232, 215), (200, 135, 232, 215), 11.0, car_stopped_since=12.0
+        )
+        self.assertFalse(ok_bef)
+        self.assertEqual(code_bef, "passerby_before_stop")
+
+        # Security guard walking ~28px away in aisle -> rejected with proportional pad
+        ok_guard, code_guard = check_spawn_at_door(
+            car_box, 10.0, 3.0, (248, 135, 275, 215), (248, 135, 275, 215), 14.0, car_stopped_since=12.0
+        )
+        self.assertFalse(ok_guard)
+        self.assertEqual(code_guard, "not_near_car")
+
+        # Real driver spawning right at parked car's door after stop -> accepted
+        ok_drv, code_drv = check_spawn_at_door(
+            car_box, 10.0, 3.0, (215, 135, 245, 215), (205, 135, 235, 215), 14.0, car_stopped_since=12.0
+        )
+        self.assertTrue(ok_drv)
+        self.assertEqual(code_drv, "spawn_at_door_parked")
+
+    def test_v216_park_cam_without_plate_does_not_save_shot1(self):
+        from datetime import datetime
+        from unittest.mock import MagicMock, patch
+        import numpy as np
+        spa = self._import_spa()
+
+        class _Arr:
+            def __init__(self, data):
+                self._data = data
+            def tolist(self):
+                return self._data
+            def int(self):
+                return self
+
+        class _FakeBoxes:
+            def __init__(self, xyxy, ids, clss):
+                self.xyxy = _Arr(xyxy)
+                self.id = _Arr(ids) if ids is not None else None
+                self.cls = _Arr(clss)
+                self.conf = _Arr([0.9] * len(xyxy))
+
+        class _FakeRes:
+            def __init__(self, boxes):
+                self.boxes = boxes
+
+        class _MovingCarCap:
+            def __init__(self):
+                self.idx = 0
+            def isOpened(self):
+                return True
+            def read(self):
+                self.idx += 1
+                if self.idx > 6:
+                    return False, None
+                img = np.zeros((360, 640, 3), dtype=np.uint8)
+                x = 120 + self.idx * 25
+                img[140:220, x:x + 80] = 220
+                return True, img
+            def grab(self):
+                return True
+            def get(self, _):
+                return 10.0
+            def release(self):
+                pass
+
+        m = MagicMock()
+        seq = {"i": 0}
+        def _fake_track(*args, **kwargs):
+            seq["i"] += 1
+            if seq["i"] == 1:
+                return [_FakeRes(_FakeBoxes([], [], []))]
+            x1 = 100 + min(seq["i"], 4) * 45
+            return [_FakeRes(_FakeBoxes([[x1, 140, x1 + 120, 220]], [11], [2]))]
+        m.track.side_effect = _fake_track
+        m.predict.side_effect = _fake_track
+
+        mesh_calls = []
+        fake_mesh = MagicMock()
+        fake_mesh.report_vehicle.side_effect = lambda *a, **kw: mesh_calls.append(kw) or {
+            "plate": "", "conf": 0, "entry_cam": "FD-OD-2-8", "car_path": kw.get("car_path", ""),
+            "car_b64": kw.get("car_b64", ""), "v_type": "เก๋ง", "v_color": "ขาว",
+            "vehicle_key": "vk1", "route": ["FD-OD-2-8"], "match_score": 0, "match_reason": "", "visit_count": 1,
+        }
+        cam = {"id": "FD-OD-2-8", "ch": 17, "role": "park", "zone": "ลานจอด โซน 2", "label": "ลานจอด"}
+        cfg = {"nvr_ip": "127.0.0.1", "nvr_user": "a", "nvr_pass": "b", "rtsp_port": 554, "stream_code": 2, "only_incoming": True}
+        s_dt = datetime(2026, 12, 19, 6, 30, 0)
+        e_dt = datetime(2026, 12, 19, 6, 30, 15)
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(spa, "open_video_capture", return_value=_MovingCarCap()), \
+             patch.object(spa, "send_heartbeat"), \
+             patch.object(spa, "push_to_web"), \
+             patch.object(spa, "MESH", fake_mesh), \
+             patch.object(spa, "DEDUP_MEM", None), \
+             patch.object(spa, "ROLE_LEARNER", None):
+            spa.process_camera(
+                cam, cfg, m, None, "playback", "2026-12-19", s_dt, e_dt, td,
+                "06:30", "06:30", count_done=False, mission="plate_person", save_images=True,
+            )
+            saved_car_jpgs = [f for f in os.listdir(td) if f.endswith("_car.jpg")]
+        self.assertEqual(saved_car_jpgs, [])
+        self.assertTrue(all(not c.get("car_b64") and not c.get("car_path") for c in mesh_calls))
 
 
 if __name__ == "__main__":
