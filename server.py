@@ -1,0 +1,1520 @@
+"""SOC Vision AI — Local Edition Web Server & AI Job Controller.
+100% Local (Python stdlib ThreadingHTTPServer + SQLite + Disk Captures).
+Zero Cloud / Zero Quota / Zero external web-framework dependencies.
+"""
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from collections import deque
+from datetime import datetime
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+
+from config_manager import APP_VERSION, ConfigManager, get_lan_ips
+from local_store import LocalStore, clean_cameras, clean_str, sanitize_date, sanitize_id
+from tunnel_manager import TunnelManager
+from updater import (
+    MAX_ZIP_BYTES,
+    apply_update_zip_bytes,
+    check_remote_update,
+    download_and_apply_update,
+    spawn_delayed_relaunch,
+)
+from xlsx_export import build_csv_bytes, build_xlsx_bytes
+
+HOST_NAME = socket.gethostname()[:40]
+NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+VALID_SPEED_MODES = ("auto", "1", "2", "4", "8", "16")
+_CAM_ID_EXTRACT_RE = re.compile(r"FD-OD-\d+-\d+", re.IGNORECASE)
+_CAM_ID_VALID_RE = re.compile(r"^[A-Za-z0-9-]{3,20}$")
+_TIME_STR_RE = re.compile(r"^\d{2}:\d{2}(:\d{2})?$")
+REQUIRED_AI_PKGS = [
+    ("cv2", "opencv-python"),
+    ("ultralytics", "ultralytics"),
+    ("torchvision", "torchvision"),
+    ("easyocr", "easyocr"),
+    ("requests", "requests"),
+]
+OPTIONAL_ACCEL_PKGS = [
+    ("openvino", "openvino"),
+    ("onnxruntime", "onnxruntime"),
+]
+_B64_JPEG_RE = re.compile(r"^data:image/(jpeg|jpg|png);base64,(.+)$", re.IGNORECASE | re.DOTALL)
+
+
+def find_compatible_python():
+    """Return a Python 3.10-3.12 executable path (prebuilt wheels for torch/easyocr)."""
+    if (3, 10) <= sys.version_info[:2] <= (3, 12):
+        exe = sys.executable
+        if exe.lower().endswith("pythonw.exe"):
+            cand = exe[:-11] + "python.exe"
+            if os.path.exists(cand):
+                return cand
+        return exe
+    for ver in ("-3.12", "-3.11", "-3.10"):
+        try:
+            r = subprocess.run(
+                ["py", ver, "-c", "import sys; print(sys.executable)"],
+                capture_output=True, text=True, timeout=10, creationflags=NO_WIN,
+            )
+            lines = (r.stdout or "").strip().splitlines()
+            if r.returncode == 0 and lines and os.path.exists(lines[-1]):
+                return lines[-1]
+        except Exception:
+            pass
+    local = os.environ.get("LOCALAPPDATA", "")
+    for cand in (
+        os.path.join(local, "Python", "pythoncore-3.12-64", "python.exe"),
+        os.path.join(local, "Programs", "Python", "Python312", "python.exe"),
+        os.path.join(local, "Python", "pythoncore-3.11-64", "python.exe"),
+        os.path.join(local, "Programs", "Python", "Python311", "python.exe"),
+    ):
+        if cand and os.path.exists(cand):
+            return cand
+    return None
+
+
+def probe_missing_ai_packages(py_exe):
+    if not py_exe:
+        return [pip_name for _, pip_name in REQUIRED_AI_PKGS]
+    probe = (
+        "import importlib.util, json; "
+        "pkgs=[('cv2','opencv-python'),('ultralytics','ultralytics'),('torchvision','torchvision'),('easyocr','easyocr'),('requests','requests')]; "
+        "print(json.dumps([p for m,p in pkgs if importlib.util.find_spec(m) is None]))"
+    )
+    try:
+        r = subprocess.run([py_exe, "-c", probe], capture_output=True, text=True, timeout=20, creationflags=NO_WIN)
+        if r.returncode == 0 and (r.stdout or "").strip():
+            return json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception:
+        pass
+    return [pip_name for _, pip_name in REQUIRED_AI_PKGS]
+
+
+def normalize_command(raw):
+    c = raw if isinstance(raw, dict) else {}
+    op = c.get("op") if c.get("op") in ("start", "stop", "snapshot") else "start"
+    mode = c.get("mode") if c.get("mode") in ("live", "playback", "test") else ("test" if op == "snapshot" else "live")
+    mission = c.get("mission") if c.get("mission") in ("plate_person", "plate_only", "person_only") else "plate_person"
+    try:
+        workers = max(1, min(6, int(round(float(c.get("workers") or 4)))))
+    except Exception:
+        workers = 4
+    try:
+        dur_min = max(0, min(720, int(round(float(c.get("durationMin") or 0)))))
+    except Exception:
+        dur_min = 0
+    speed_raw = str(c.get("speedMode") or "auto").strip().lower()
+    speed_mode = speed_raw if speed_raw in VALID_SPEED_MODES else "auto"
+    return {
+        "id": sanitize_id(c.get("id") or f"cmd_{int(time.time() * 1000):x}"),
+        "op": op,
+        "mode": mode,
+        "mission": mission,
+        "speedMode": speed_mode,
+        "date": sanitize_date(c.get("date")) or datetime.now().strftime("%Y-%m-%d"),
+        "startTime": clean_str(c.get("startTime"), 12) or "06:00",
+        "endTime": clean_str(c.get("endTime"), 12) or "08:00",
+        "cameras": clean_cameras(c.get("cameras")),
+        "workers": workers,
+        "durationMin": dur_min,
+        "targetPlate": clean_str(c.get("targetPlate"), 32),
+        "targetColor": clean_str(c.get("targetColor"), 20),
+        "createdAt": int(time.time() * 1000),
+    }
+
+
+def clean_journeys(raw):
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        out.append({
+            "vehicleKey": clean_str(item.get("vehicleKey"), 48),
+            "plate": clean_str(item.get("plate"), 32),
+            "vehicleType": clean_str(item.get("vehicleType"), 24),
+            "vehicleColor": clean_str(item.get("vehicleColor"), 24),
+            "lastCam": clean_str(item.get("lastCam"), 32),
+            "zone": clean_str(item.get("zone"), 40),
+            "route": clean_cameras(item.get("route")),
+            "matchScore": max(0, min(100, int(round(float(item.get("matchScore") or 0))))),
+            "visitCount": max(0, min(99999, int(round(float(item.get("visitCount") or 0))))),
+            "state": clean_str(item.get("state") or "tracking", 24),
+            "updatedAt": int(float(item.get("updatedAt") or 0)),
+        })
+        if len(out) >= 8:
+            break
+    return out
+
+
+class TokenManager:
+    """Persistent HMAC-SHA256 session tokens so updates/restarts don't force PIN re-entry."""
+
+    def __init__(self, ttl_sec=86400 * 30, secret_path=None):
+        self.ttl_sec = int(ttl_sec)
+        self._secret_path = secret_path
+        self._lock = threading.Lock()
+        self._secret = self._load_or_create_secret()
+
+    def _load_or_create_secret(self):
+        if self._secret_path and os.path.isfile(self._secret_path):
+            try:
+                raw = open(self._secret_path, "r", encoding="utf-8").read().strip()
+                if len(raw) == 64:
+                    return bytes.fromhex(raw)
+            except Exception:
+                pass
+        sec = secrets.token_bytes(32)
+        self._persist_secret(sec)
+        return sec
+
+    def _persist_secret(self, sec):
+        if not self._secret_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self._secret_path), exist_ok=True)
+            tmp = self._secret_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(sec.hex())
+            os.replace(tmp, self._secret_path)
+        except Exception:
+            pass
+
+    def rotate(self):
+        with self._lock:
+            self._secret = secrets.token_bytes(32)
+            self._persist_secret(self._secret)
+
+    def issue(self):
+        exp = int(time.time()) + self.ttl_sec
+        nonce = secrets.token_hex(8)
+        payload = f"{exp}.{nonce}"
+        with self._lock:
+            sec = self._secret
+        sig = hmac.new(sec, payload.encode("ascii"), hashlib.sha256).hexdigest()
+        return f"{payload}.{sig}"
+
+    def verify(self, token):
+        tok = str(token or "").strip()
+        parts = tok.split(".")
+        if len(parts) != 3:
+            return False
+        exp_s, nonce, sig = parts
+        try:
+            exp = int(exp_s)
+        except ValueError:
+            return False
+        if exp < int(time.time()):
+            return False
+        payload = f"{exp_s}.{nonce}"
+        with self._lock:
+            sec = self._secret
+        expected = hmac.new(sec, payload.encode("ascii"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expected)
+
+
+class JobController:
+    """Runs soc_parking_ai.py locally as a subprocess and tracks live status/frames."""
+
+    def __init__(self, base_dir, data_dir, config_mgr, store, local_port, worker_key, log_cb=None):
+        self.base_dir = os.path.abspath(base_dir)
+        self.data_dir = os.path.abspath(data_dir)
+        self.config_mgr = config_mgr
+        self.store = store
+        self.local_port = local_port
+        self.worker_key = worker_key
+        self.log_cb = log_cb
+
+        self._lock = threading.Lock()
+        self._proc = None
+        self._running = False
+        self._installing = False
+        self._logs = deque(maxlen=120)
+        self._env_cache = None
+        self._env_cache_ts = 0.0
+
+        self.agent_command = None
+        self.live_frame = None
+        self.live_frame_bytes = b""
+        self.frame_history = deque(maxlen=120)
+        self._frame_blobs = {}
+        self.cam_frames = {}
+        self._cam_blobs = {}
+        self.ai_decisions = deque(maxlen=60)
+        self.runtime_control = {
+            "speedMode": "auto",
+            "paused": False,
+            "seekSeq": 0,
+            "seekDeltaSec": 0,
+            "seekCam": "",
+            "seekTargetTime": "",
+        }
+        self.agent_status = {
+            "state": "standby",
+            "mode": "",
+            "mission": "plate_person",
+            "currentSpeed": 1,
+            "speedMode": "auto",
+            "aiReason": "",
+            "paused": False,
+            "cpuPct": 0.0,
+            "speedCap": 16,
+            "dedupSkipped": 0,
+            "masterClock": "",
+            "activeEyes": [],
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "startTime": "06:00",
+            "endTime": "08:00",
+            "currentCam": "",
+            "doneCams": 0,
+            "totalCams": 18,
+            "eventsFound": 0,
+            "device": "Local Server",
+            "host": HOST_NAME,
+            "agentVersion": APP_VERSION,
+            "message": "พร้อมทำงานแบบ Local 100% — เลือกช่วงเวลาและกดเริ่มงานได้เลย",
+            "lastCmdId": "",
+            "cameras": [],
+            "startedAt": 0,
+            "durationMin": 0,
+            "clipTime": "",
+            "progressPct": 0,
+            "etaSec": -1,
+            "frameSeq": 0,
+            "memoryCount": 0,
+            "reidBackend": "",
+            "activeJourneys": [],
+            "huntQueue": None,
+            "verifyAudit": None,
+            "updatedAt": int(time.time() * 1000),
+        }
+
+    def log(self, msg):
+        line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
+        with self._lock:
+            self._logs.append(line)
+        if self.log_cb:
+            try:
+                self.log_cb(line)
+            except Exception:
+                pass
+
+    def get_recent_logs(self, limit=40):
+        with self._lock:
+            return list(self._logs)[-limit:]
+
+    def get_snapshot(self):
+        with self._lock:
+            st = dict(self.agent_status)
+            st["updatedAt"] = int(time.time() * 1000) if st.get("state") == "standby" else st.get("updatedAt", int(time.time() * 1000))
+            return st, (dict(self.agent_command) if self.agent_command else None), (dict(self.live_frame) if self.live_frame else None)
+
+    def get_live_frame_bytes(self):
+        with self._lock:
+            return self.live_frame_bytes
+
+    def get_monitor_extras(self):
+        with self._lock:
+            cam_frames_copy = {k: dict(v) for k, v in self.cam_frames.items()}
+            return cam_frames_copy, list(self.frame_history), list(self.ai_decisions), dict(self.runtime_control)
+
+    def get_frame_by_seq(self, seq):
+        with self._lock:
+            return self._frame_blobs.get(int(seq), b"")
+
+    def get_cam_frame_bytes(self, cam_id):
+        with self._lock:
+            return self._cam_blobs.get(str(cam_id or "").strip().upper(), b"")
+
+    def get_runtime_control(self):
+        with self._lock:
+            return dict(self.runtime_control)
+
+    def set_runtime_control(self, patch):
+        p = patch if isinstance(patch, dict) else {}
+        log_msg = ""
+        with self._lock:
+            ctrl = self.runtime_control
+            if "speedMode" in p:
+                sm = str(p.get("speedMode") or "auto").strip().lower()
+                if sm in VALID_SPEED_MODES:
+                    ctrl["speedMode"] = sm
+                    self.agent_status["speedMode"] = sm
+                    log_msg = f"[CTRL] เปลี่ยนโหมดความเร็วเป็น {sm}"
+            if "paused" in p:
+                ctrl["paused"] = bool(p.get("paused"))
+                self.agent_status["paused"] = ctrl["paused"]
+                log_msg = "[CTRL] " + ("พักสแกนชั่วคราว" if ctrl["paused"] else "เล่นต่อ")
+            seek_delta = 0
+            if "seekDeltaSec" in p:
+                try:
+                    seek_delta = max(-1800, min(1800, int(round(float(p.get("seekDeltaSec") or 0)))))
+                except Exception:
+                    seek_delta = 0
+            seek_time = str(p.get("seekTargetTime") or "").strip()
+            if seek_time and not _TIME_STR_RE.match(seek_time):
+                seek_time = ""
+            if seek_delta != 0 or seek_time:
+                ctrl["seekSeq"] = int(ctrl.get("seekSeq") or 0) + 1
+                ctrl["seekDeltaSec"] = seek_delta
+                ctrl["seekTargetTime"] = seek_time
+                scam = clean_str(p.get("seekCam"), 24).upper()
+                ctrl["seekCam"] = scam if _CAM_ID_VALID_RE.match(scam) else ""
+                log_msg = f"[SEEK #{ctrl['seekSeq']}] delta={seek_delta}s target={seek_time or '-'}"
+            out = dict(ctrl)
+        if log_msg:
+            self.log(log_msg)
+        return out
+
+    def update_heartbeat(self, raw_status):
+        s = raw_status if isinstance(raw_status, dict) else {}
+        now_ms = int(time.time() * 1000)
+        try:
+            eta_raw = s.get("etaSec")
+            eta_sec = -1 if eta_raw in (None, "") else max(-1, int(round(float(eta_raw))))
+        except Exception:
+            eta_sec = -1
+        try:
+            prog = max(0, min(100, int(round(float(s.get("progressPct") or 0)))))
+        except Exception:
+            prog = 0
+        try:
+            fseq = max(0, int(round(float(s.get("frameSeq") or 0))))
+        except Exception:
+            fseq = 0
+        clip_time = clean_str(s.get("clipTime"), 16)
+        try:
+            cur_speed = max(1, min(16, int(round(float(s.get("currentSpeed") or 1)))))
+        except Exception:
+            cur_speed = 1
+        spd_mode_raw = str(s.get("speedMode") or self.runtime_control.get("speedMode") or "auto").strip().lower()
+        spd_mode = spd_mode_raw if spd_mode_raw in VALID_SPEED_MODES else "auto"
+        ai_reason = clean_str(s.get("aiReason"), 180)
+        paused_flag = bool(s.get("paused", self.runtime_control.get("paused", False)))
+        hq_raw = s.get("huntQueue")
+        hq_clean = None
+        if isinstance(hq_raw, dict):
+            hq_items = []
+            for it in (hq_raw.get("items") or [])[:20]:
+                if isinstance(it, dict):
+                    hq_items.append({
+                        "id": clean_str(it.get("id"), 24),
+                        "plate": clean_str(it.get("plate"), 32),
+                        "entryCam": clean_str(it.get("entryCam"), 24),
+                        "zone": clean_str(it.get("zone"), 12),
+                        "entryTime": clean_str(it.get("entryTime"), 16),
+                        "status": clean_str(it.get("status") or "queued", 16),
+                        "parkCam": clean_str(it.get("parkCam"), 24),
+                    })
+            hq_clean = {
+                "total": max(0, int(round(float(hq_raw.get("total") or len(hq_items))))),
+                "done": max(0, int(round(float(hq_raw.get("done") or 0)))),
+                "captured": max(0, int(round(float(hq_raw.get("captured") or 0)))),
+                "currentId": clean_str(hq_raw.get("currentId"), 24),
+                "items": hq_items,
+            }
+        va_raw = s.get("verifyAudit")
+        va_clean = None
+        if isinstance(va_raw, dict):
+            va_st = clean_str(va_raw.get("state"), 16)
+            if va_st not in ("idle", "running", "clean", "verified"):
+                va_st = "idle"
+            va_clean = {
+                "state": va_st,
+                "failedSlices": max(0, int(round(float(va_raw.get("failedSlices") or 0)))),
+                "missedHunts": max(0, int(round(float(va_raw.get("missedHunts") or 0)))),
+                "unreadablePlates": max(0, int(round(float(va_raw.get("unreadablePlates") or 0)))),
+                "totalChecks": max(0, int(round(float(va_raw.get("totalChecks") or 0)))),
+                "doneChecks": max(0, int(round(float(va_raw.get("doneChecks") or 0)))),
+                "recovered": max(0, int(round(float(va_raw.get("recovered") or 0)))),
+                "summary": clean_str(va_raw.get("summary"), 160),
+            }
+        new_st = {
+            "state": clean_str(s.get("state") or "running", 24),
+            "mode": clean_str(s.get("mode"), 24),
+            "date": sanitize_date(s.get("date")) or "",
+            "mission": s.get("mission") if s.get("mission") in ("plate_person", "plate_only", "person_only") else "",
+            "currentSpeed": cur_speed,
+            "speedMode": spd_mode,
+            "aiReason": ai_reason,
+            "paused": paused_flag,
+            "cpuPct": round(max(0.0, min(100.0, float(s.get("cpuPct") or 0.0))), 1),
+            "speedCap": max(1, min(16, int(round(float(s.get("speedCap") or 16))))),
+            "dedupSkipped": max(0, int(round(float(s.get("dedupSkipped") or 0)))),
+            "masterClock": clean_str(s.get("masterClock"), 16),
+            "activeEyes": clean_cameras(s.get("activeEyes")),
+            "startTime": clean_str(s.get("startTime"), 12),
+            "endTime": clean_str(s.get("endTime"), 12),
+            "currentCam": clean_str(s.get("currentCam"), 48),
+            "doneCams": max(0, min(99, int(round(float(s.get("doneCams") or 0))))),
+            "totalCams": max(0, min(99, int(round(float(s.get("totalCams") or 18))))),
+            "eventsFound": max(0, int(round(float(s.get("eventsFound") or 0)))),
+            "device": clean_str(s.get("device"), 32),
+            "host": clean_str(s.get("host") or HOST_NAME, 48),
+            "agentVersion": clean_str(s.get("agentVersion") or APP_VERSION, 16),
+            "message": clean_str(s.get("message"), 220),
+            "lastCmdId": clean_str(s.get("lastCmdId"), 48),
+            "cameras": clean_cameras(s.get("cameras")),
+            "startedAt": int(float(s.get("startedAt") or 0)),
+            "durationMin": max(0, min(1440, int(round(float(s.get("durationMin") or 0))))),
+            "clipTime": clip_time,
+            "progressPct": prog,
+            "etaSec": eta_sec,
+            "frameSeq": fseq,
+            "memoryCount": max(0, int(round(float(s.get("memoryCount") or 0)))),
+            "reidBackend": clean_str(s.get("reidBackend"), 32),
+            "activeJourneys": clean_journeys(s.get("activeJourneys")),
+            "huntQueue": hq_clean,
+            "verifyAudit": va_clean,
+            "updatedAt": now_ms,
+        }
+
+        lf_out = None
+        preview_img = str(s.get("previewImg") or "").strip()
+        cam_id_raw = clean_str(s.get("camId"), 24).upper()
+        if not cam_id_raw:
+            m_cam = _CAM_ID_EXTRACT_RE.search(str(s.get("previewCam") or s.get("currentCam") or ""))
+            cam_id_raw = m_cam.group(0).upper() if m_cam else ""
+        if preview_img:
+            m = _B64_JPEG_RE.match(preview_img)
+            raw_bytes = b""
+            if m:
+                try:
+                    raw_bytes = base64.b64decode(m.group(2), validate=True)
+                except Exception:
+                    raw_bytes = b""
+            if raw_bytes:
+                seq_key = fseq if fseq > 0 else now_ms
+                img_url = f"/api/live-frame.jpg?seq={seq_key}"
+                lf_out = {
+                    "img": img_url,
+                    "cam": clean_str(s.get("previewCam") or s.get("currentCam"), 48),
+                    "camId": cam_id_raw,
+                    "mode": clean_str(s.get("mode"), 24),
+                    "capturedAt": int(float(s.get("previewAt") or now_ms)),
+                    "cars": max(0, int(round(float(s.get("cars") or 0)))),
+                    "persons": max(0, int(round(float(s.get("persons") or 0)))),
+                    "clipTime": clip_time,
+                    "progressPct": prog,
+                    "etaSec": eta_sec,
+                    "frameSeq": seq_key,
+                    "currentSpeed": cur_speed,
+                    "speedMode": spd_mode,
+                    "aiReason": ai_reason,
+                    "paused": paused_flag,
+                    "message": clean_str(s.get("message"), 180),
+                    "updatedAt": now_ms,
+                }
+                hist_entry = {
+                    "seq": seq_key,
+                    "cam": lf_out["cam"],
+                    "camId": cam_id_raw,
+                    "clipTime": clip_time,
+                    "capturedAt": lf_out["capturedAt"],
+                    "cars": lf_out["cars"],
+                    "persons": lf_out["persons"],
+                    "speed": cur_speed,
+                    "speedMode": spd_mode,
+                    "aiReason": ai_reason,
+                    "img": f"/api/frame/{seq_key}.jpg",
+                }
+                with self._lock:
+                    self.live_frame_bytes = raw_bytes
+                    self.live_frame = lf_out
+                    if len(self.frame_history) == self.frame_history.maxlen:
+                        evicted = self.frame_history[0]
+                        self._frame_blobs.pop(evicted["seq"], None)
+                    self.frame_history.append(hist_entry)
+                    self._frame_blobs[seq_key] = raw_bytes
+                    if cam_id_raw and _CAM_ID_VALID_RE.match(cam_id_raw):
+                        self._cam_blobs[cam_id_raw] = raw_bytes
+                        self.cam_frames[cam_id_raw] = {
+                            "camId": cam_id_raw,
+                            "cam": lf_out["cam"],
+                            "seq": seq_key,
+                            "img": f"/api/cam-frame/{cam_id_raw}.jpg?seq={seq_key}",
+                            "clipTime": clip_time,
+                            "capturedAt": lf_out["capturedAt"],
+                            "cars": lf_out["cars"],
+                            "persons": lf_out["persons"],
+                            "speed": cur_speed,
+                            "speedMode": spd_mode,
+                            "aiReason": ai_reason,
+                            "updatedAt": now_ms,
+                        }
+
+        dec_raw = s.get("aiDecision")
+        if isinstance(dec_raw, dict):
+            dec_entry = {
+                "time": clean_str(dec_raw.get("time") or clip_time or datetime.now().strftime("%H:%M:%S"), 16),
+                "cam": clean_str(dec_raw.get("cam") or s.get("previewCam") or s.get("currentCam"), 48),
+                "camId": clean_str(dec_raw.get("camId") or cam_id_raw, 24).upper(),
+                "prevSpeed": max(1, min(16, int(round(float(dec_raw.get("prevSpeed") or 1))))),
+                "speed": max(1, min(16, int(round(float(dec_raw.get("speed") or cur_speed))))),
+                "cars": max(0, int(round(float(dec_raw.get("cars") or 0)))),
+                "persons": max(0, int(round(float(dec_raw.get("persons") or 0)))),
+                "action": clean_str(dec_raw.get("action") or "inspect", 24),
+                "reason": clean_str(dec_raw.get("reason") or ai_reason, 180),
+                "frameSeq": max(0, int(round(float(dec_raw.get("frameSeq") or fseq or 0)))),
+            }
+            with self._lock:
+                last_d = self.ai_decisions[-1] if self.ai_decisions else None
+                dup = last_d and (last_d["camId"], last_d["speed"], last_d["action"], last_d["time"]) == (
+                    dec_entry["camId"], dec_entry["speed"], dec_entry["action"], dec_entry["time"]
+                )
+                if not dup:
+                    self.ai_decisions.append(dec_entry)
+
+        with self._lock:
+            self.agent_status = new_st
+            cur_lf = dict(self.live_frame) if self.live_frame else None
+        return new_st, cur_lf
+
+    def get_env_status(self, force=False):
+        now = time.time()
+        if not force and self._env_cache and (now - self._env_cache_ts) < 60.0:
+            return dict(self._env_cache)
+        py_exe = find_compatible_python()
+        missing = probe_missing_ai_packages(py_exe) if py_exe else [p for _, p in REQUIRED_AI_PKGS]
+        info = {
+            "pythonReady": bool(py_exe),
+            "pythonPath": py_exe or "",
+            "missingPackages": missing,
+            "aiReady": bool(py_exe and not missing),
+            "installing": self._installing,
+        }
+        self._env_cache = info
+        self._env_cache_ts = now
+        return dict(info)
+
+    def _run_subprocess(self, cmd, extra_env=None):
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.Popen(
+            cmd, cwd=self.base_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", env=env, creationflags=NO_WIN,
+        )
+        with self._lock:
+            self._proc = proc
+        last_line = ""
+        if proc.stdout:
+            for line in proc.stdout:
+                s = line.rstrip()
+                if s:
+                    last_line = s
+                    self.log(s)
+        rc = proc.wait()
+        with self._lock:
+            if self._proc is proc:
+                self._proc = None
+        return rc, last_line
+
+    def _ensure_ai_env(self, cmd_id=""):
+        py_exe = find_compatible_python()
+        if not py_exe:
+            msg = "กำลังติดตั้ง Python 3.12 อัตโนมัติ (~30 วินาที)..."
+            self.log("[PYTHON] " + msg)
+            self.update_heartbeat({"state": "installing", "message": msg, "lastCmdId": cmd_id})
+            try:
+                self._run_subprocess(["py", "install", "3.12"])
+            except Exception as ex:
+                self.log(f"[PYTHON] py install 3.12 ข้าม: {ex}")
+            py_exe = find_compatible_python()
+            if not py_exe:
+                try:
+                    self._run_subprocess([
+                        "winget", "install", "-e", "--id", "Python.Python.3.12",
+                        "--silent", "--accept-package-agreements", "--accept-source-agreements",
+                    ])
+                except Exception as ex:
+                    self.log(f"[PYTHON] winget ข้าม: {ex}")
+                py_exe = find_compatible_python()
+        if not py_exe:
+            return None, "ไม่พบ Python 3.10-3.12 (เปิด cmd พิมพ์: py install 3.12)"
+
+        missing = probe_missing_ai_packages(py_exe)
+        if missing:
+            msg = f"กำลังติดตั้งไลบรารี AI ({', '.join(missing)})... รอ 1-3 นาที"
+            self.log("[INSTALL] " + msg)
+            self.update_heartbeat({"state": "installing", "message": msg, "lastCmdId": cmd_id})
+            chk = subprocess.run([py_exe, "-m", "pip", "--version"], capture_output=True, text=True, creationflags=NO_WIN)
+            if chk.returncode != 0:
+                self._run_subprocess([py_exe, "-m", "ensurepip", "--upgrade"])
+            rc, last = self._run_subprocess([py_exe, "-m", "pip", "install", "--upgrade"] + missing)
+            if rc != 0:
+                return None, f"ติดตั้งไลบรารีไม่สำเร็จ: {last}"
+            self._env_cache = None
+        # Optional CPU accelerators (non-fatal if wheel unavailable on this host)
+        try:
+            opt_probe = (
+                "import importlib.util, json; "
+                "pkgs=[('openvino','openvino'),('onnxruntime','onnxruntime')]; "
+                "print(json.dumps([p for m,p in pkgs if importlib.util.find_spec(m) is None]))"
+            )
+            rr = subprocess.run([py_exe, "-c", opt_probe], capture_output=True, text=True, timeout=15, creationflags=NO_WIN)
+            opt_missing = json.loads((rr.stdout or "").strip().splitlines()[-1]) if rr.returncode == 0 and (rr.stdout or "").strip() else []
+            if opt_missing:
+                self.log(f"[ACCEL] กำลังติดตั้งตัวเร่งความเร็ว CPU เสริม ({', '.join(opt_missing)})...")
+                arc, alast = self._run_subprocess([py_exe, "-m", "pip", "install", "--upgrade"] + opt_missing)
+                if arc == 0:
+                    self.log("[ACCEL] ติดตั้ง OpenVINO/ONNX Runtime สำเร็จ")
+                else:
+                    self.log(f"[ACCEL] ข้ามตัวเร่งเสริม (ระบบยังทำงานปกติ): {alast}")
+        except Exception as ex:
+            self.log(f"[ACCEL] ข้ามตัวเร่งเสริม: {ex}")
+        return py_exe, None
+
+    def install_ai_libs_async(self):
+        with self._lock:
+            if self._running or self._installing:
+                return False, "กำลังทำงานหรือติดตั้งอยู่แล้ว"
+            self._installing = True
+
+        def _bg():
+            try:
+                py_exe, err = self._ensure_ai_env()
+                if err:
+                    self.log("[ERROR] " + err)
+                    self.update_heartbeat({"state": "error", "message": err})
+                else:
+                    msg = f"ติดตั้งไลบรารี AI ครบพร้อมใช้งาน ({py_exe})"
+                    self.log("[READY] " + msg)
+                    self.update_heartbeat({"state": "standby", "message": msg})
+            finally:
+                self._env_cache = None
+                with self._lock:
+                    self._installing = False
+
+        threading.Thread(target=_bg, daemon=True).start()
+        return True, "เริ่มตรวจสอบและติดตั้งไลบรารี AI แล้ว"
+
+    def stop_job(self, cmd_id=""):
+        with self._lock:
+            self._running = False
+            proc = self._proc
+        if proc:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+            except Exception:
+                pass
+        self.log("[STOP] หยุดการทำงานของ AI แล้ว")
+        self.update_heartbeat({
+            "state": "standby",
+            "message": "หยุดการทำงานแล้ว — พร้อมรับคำสั่งใหม่",
+            "lastCmdId": cmd_id,
+        })
+
+    def dispatch_command(self, raw_cmd):
+        cmd = normalize_command(raw_cmd)
+        with self._lock:
+            self.agent_command = cmd
+        op = cmd["op"]
+        if op == "stop":
+            self.stop_job(cmd_id=cmd["id"])
+            return cmd
+
+        # If running, stop current job first
+        if self._running:
+            self.stop_job(cmd_id=cmd["id"])
+            for _ in range(30):
+                if not self._running:
+                    break
+                time.sleep(0.1)
+
+        with self._lock:
+            self._running = True
+            if op == "start":
+                self.runtime_control = {
+                    "speedMode": cmd["speedMode"],
+                    "paused": False,
+                    "seekSeq": 0,
+                    "seekDeltaSec": 0,
+                    "seekCam": "",
+                    "seekTargetTime": "",
+                }
+                self.frame_history.clear()
+                self._frame_blobs.clear()
+                self.cam_frames.clear()
+                self._cam_blobs.clear()
+                self.ai_decisions.clear()
+
+        threading.Thread(target=self._worker_thread, args=(cmd,), daemon=True).start()
+        return cmd
+
+    def _worker_thread(self, cmd):
+        mode = cmd["mode"]
+        date_str = cmd["date"]
+        start_t = cmd["startTime"]
+        end_t = cmd["endTime"]
+        cams = cmd["cameras"]
+        total_cams = 1 if mode == "test" else (len(cams) if cams else 18)
+        started_ms = int(time.time() * 1000)
+        try:
+            cfg = self.config_mgr.get_config()
+            if not cfg.get("nvr_pass"):
+                msg = "ยังไม่ได้ตั้งค่ารหัสผ่าน NVR6 — เปิด '⚙️ ตั้งค่า NVR6' บนหน้าเว็บเพื่อใส่รหัสผ่านก่อนเริ่มงาน"
+                self.log("[WARN] " + msg)
+                self.update_heartbeat({
+                    "state": "error", "mode": mode, "date": date_str, "startTime": start_t, "endTime": end_t,
+                    "totalCams": total_cams, "lastCmdId": cmd["id"], "message": msg,
+                })
+                return
+
+            py_exe, err = self._ensure_ai_env(cmd_id=cmd["id"])
+            if err or not py_exe:
+                self.update_heartbeat({
+                    "state": "error", "mode": mode, "date": date_str, "startTime": start_t, "endTime": end_t,
+                    "totalCams": total_cams, "lastCmdId": cmd["id"], "message": err or "ไม่พบ Python 3.12",
+                })
+                return
+
+            if not self._running:
+                return
+
+            agent_script = os.path.join(self.base_dir, "soc_parking_ai.py")
+            local_url = f"http://127.0.0.1:{self.local_port}/api/cctv-ai"
+            run_msg = f"กำลังเริ่มสแกน AI ({mode}) {len(cams) if cams else 18} กล้อง..."
+            self.log("[RUN] " + run_msg)
+            self.update_heartbeat({
+                "state": "running", "mode": mode, "mission": cmd["mission"],
+                "date": date_str, "startTime": start_t, "endTime": end_t,
+                "totalCams": total_cams, "startedAt": started_ms, "durationMin": cmd["durationMin"],
+                "cameras": cams, "lastCmdId": cmd["id"], "message": run_msg,
+            })
+
+            cli = [
+                py_exe, "-u", agent_script,
+                "--config", self.config_mgr.config_path,
+                "--mode", mode,
+                "--mission", cmd["mission"],
+                "--speed-mode", cmd["speedMode"],
+                "--date", date_str,
+                "--start", start_t,
+                "--end", end_t,
+                "--workers", str(cmd["workers"]),
+                "--cmd-id", cmd["id"],
+                "--local-url", local_url,
+                "--data-dir", self.data_dir,
+            ]
+            if cams:
+                cli += ["--cameras", ",".join(cams)]
+            if cmd["targetPlate"]:
+                cli += ["--target-plate", cmd["targetPlate"]]
+            if cmd["targetColor"]:
+                cli += ["--target-color", cmd["targetColor"]]
+            if mode == "live" and cmd["durationMin"] > 0:
+                cli += ["--duration-min", str(cmd["durationMin"])]
+
+            rc, last = self._run_subprocess(cli, extra_env={"SOC_LOCAL_WORKER_KEY": self.worker_key})
+            if not self._running:
+                self.update_heartbeat({
+                    "state": "standby", "mode": mode, "date": date_str,
+                    "lastCmdId": cmd["id"], "message": "หยุดการทำงานแล้ว — พร้อมรับคำสั่งใหม่",
+                })
+            elif rc != 0:
+                self.update_heartbeat({
+                    "state": "error", "mode": mode, "date": date_str,
+                    "lastCmdId": cmd["id"], "message": f"หยุดเพราะ error (code {rc}): {last}",
+                })
+        except Exception as ex:
+            self.log(f"[ERROR] {ex}")
+            self.update_heartbeat({"state": "error", "lastCmdId": cmd["id"], "message": f"เกิดข้อผิดพลาด: {ex}"})
+        finally:
+            with self._lock:
+                self._running = False
+
+
+class AppContext:
+    def __init__(self, base_dir, data_dir, port, log_cb=None, on_restart=None):
+        self.base_dir = os.path.abspath(base_dir)
+        self.web_dir = os.path.join(self.base_dir, "web")
+        self.data_dir = os.path.abspath(data_dir or os.path.join(self.base_dir, "data"))
+        self.port = int(port)
+        self.started_at = time.time()
+        self.config_mgr = ConfigManager(self.base_dir)
+        self.store = LocalStore(self.data_dir)
+        self.tokens = TokenManager(secret_path=os.path.join(self.data_dir, ".session_secret"))
+        self.worker_key = secrets.token_hex(24)
+        self._on_restart = on_restart
+        self._restart_lock = threading.Lock()
+        self._restarting = False
+        self._remote_lock = threading.Lock()
+        self._remote_last_seen = 0.0
+        self._remote_last_ip = ""
+        self.controller = JobController(
+            self.base_dir, self.data_dir, self.config_mgr, self.store,
+            self.port, self.worker_key, log_cb=log_cb,
+        )
+        self.tunnel = TunnelManager(
+            self.base_dir, self.data_dir, self.config_mgr, self.port, log_cb=self.controller.log
+        )
+        self._stop_evt = threading.Event()
+        self._update_cache = None
+        self._cleanup_thread = threading.Thread(target=self._retention_loop, daemon=True)
+        self._cleanup_thread.start()
+        self._upd_thread = threading.Thread(target=self._bg_check_update, daemon=True)
+        self._upd_thread.start()
+
+    def _bg_check_update(self):
+        if self._stop_evt.wait(4.0):
+            return
+        try:
+            url = str(self.config_mgr.get_config().get("update_manifest_url") or "").strip()
+            if not url:
+                return
+            info = check_remote_update(url, APP_VERSION)
+            self._update_cache = info
+            if info.get("hasUpdate"):
+                self.controller.log(f"[UPDATE] พบเวอร์ชันใหม่ v{info.get('latestVersion')} — กดปุ่ม '⬆️ อัปเดต' บนหน้าเว็บเพื่อเปลี่ยนเวอร์ชันทันที")
+        except Exception:
+            pass
+
+    def trigger_restart(self):
+        if self._on_restart is None:
+            return False
+        with self._restart_lock:
+            if self._restarting:
+                return True
+            self._restarting = True
+        cb = self._on_restart
+
+        def _bg():
+            time.sleep(0.6)
+            try:
+                cb()
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True).start()
+        return True
+
+    def _retention_loop(self):
+        # Run initial retention cleanup shortly after boot, then every 6 hours
+        try:
+            days = self.config_mgr.get_config().get("retention_days", 30)
+            res = self.store.cleanup_old_data(days)
+            if res["deletedEvents"] or res["deletedDirs"]:
+                self.controller.log(
+                    f"[RETENTION] ล้างข้อมูลเก่ากว่า {days} วัน: ลบ {res['deletedEvents']} เคส, {res['deletedDirs']} โฟลเดอร์"
+                )
+        except Exception:
+            pass
+        while not self._stop_evt.wait(6 * 3600):
+            try:
+                days = self.config_mgr.get_config().get("retention_days", 30)
+                self.store.cleanup_old_data(days)
+            except Exception:
+                pass
+
+    def lan_urls(self):
+        return [f"http://{ip}:{self.port}" for ip in get_lan_ips()]
+
+    def note_remote_client(self, client_ip=""):
+        with self._remote_lock:
+            self._remote_last_seen = time.time()
+            self._remote_last_ip = clean_str(client_ip, 64)
+
+    def get_remote_monitor_status(self):
+        with self._remote_lock:
+            last_seen = self._remote_last_seen
+            last_ip = self._remote_last_ip
+        seen_ever = last_seen > 0
+        ago_sec = int(max(0, time.time() - last_seen)) if seen_ever else -1
+        return {
+            "connected": bool(seen_ever and ago_sec <= 20),
+            "seenEver": seen_ever,
+            "lastSeenAt": int(last_seen * 1000) if seen_ever else 0,
+            "agoSec": ago_sec,
+            "clientIp": last_ip,
+        }
+
+    def get_camera_node_status(self):
+        cfg = self.config_mgr.get_config()
+        tun = self.tunnel.get_status()
+        lan_list = self.lan_urls()
+        return {
+            "host": HOST_NAME,
+            "version": APP_VERSION,
+            "port": self.port,
+            "lanUrl": lan_list[0] if lan_list else f"http://localhost:{self.port}",
+            "tunnelState": tun.get("state", "stopped"),
+            "tunnelUrl": tun.get("publicUrl", ""),
+            "tunnelMode": tun.get("mode", "quick"),
+            "tunnelError": tun.get("error", ""),
+            "nvrIp": str(cfg.get("nvr_ip") or ""),
+            "rtspPort": int(cfg.get("rtsp_port") or 554),
+            "hasNvrPass": bool(cfg.get("nvr_pass")),
+            "pinEnabled": self.config_mgr.is_pin_enabled(),
+            "uptimeSec": int(max(0, time.time() - self.started_at)),
+            "recentLogs": self.controller.get_recent_logs(12),
+            "remoteMonitor": self.get_remote_monitor_status(),
+            "latestUpdate": self._update_cache,
+            "dataDir": self.data_dir,
+        }
+
+    def shutdown(self, keep_tunnel=False):
+        self._stop_evt.set()
+        if keep_tunnel:
+            self.tunnel.detach_for_restart()
+        else:
+            self.tunnel.shutdown()
+        self.controller.stop_job()
+        self.store.close()
+
+
+def _make_handler(ctx):
+    class SocLocalHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            # Keep stdout clean; errors still logged via controller if needed
+            pass
+
+        def _send_bytes(self, status, body, content_type="application/octet-stream", extra_headers=None):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _send_json(self, status, obj, extra_headers=None):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(status, raw, "application/json; charset=utf-8", extra_headers=extra_headers)
+
+        def _read_json(self):
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = 0
+            if length <= 0:
+                return {}
+            if length > 15 * 1024 * 1024:
+                raise ValueError("Payload too large")
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8", errors="replace") or "{}")
+
+        def _extract_token(self):
+            tok = self.headers.get("X-SOC-Token", "").strip()
+            if tok:
+                return tok
+            ck_hdr = self.headers.get("Cookie", "")
+            if ck_hdr:
+                c = cookies.SimpleCookie()
+                try:
+                    c.load(ck_hdr)
+                    if "soc_local_token" in c:
+                        return c["soc_local_token"].value
+                except Exception:
+                    pass
+            return ""
+
+        def _is_authenticated(self):
+            if not ctx.config_mgr.is_pin_enabled():
+                return True
+            wkey = self.headers.get("X-Local-Worker-Key", "").strip()
+            if wkey and hmac.compare_digest(wkey, ctx.worker_key):
+                return True
+            return ctx.tokens.verify(self._extract_token())
+
+        def _require_auth(self):
+            if self._is_authenticated():
+                return True
+            self._send_json(401, {"error": "ต้องใส่รหัส PIN ก่อนเข้าใช้งาน", "pinRequired": True})
+            return False
+
+        def _serve_static(self, rel_path, content_type):
+            base_real = os.path.realpath(ctx.web_dir)
+            full = os.path.realpath(os.path.join(base_real, rel_path))
+            if not full.startswith(base_real + os.sep) or not os.path.isfile(full):
+                self._send_json(404, {"error": "Not found"})
+                return
+            with open(full, "rb") as f:
+                data = f.read()
+            self._send_bytes(200, data, content_type)
+
+        def _maybe_note_remote(self):
+            client_tag = (self.headers.get("X-SOC-Client") or "").strip().lower()
+            cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+            xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            peer_ip = (self.client_address[0] if self.client_address else "") or ""
+            if client_tag == "remote" or bool(cf_ip) or (peer_ip and peer_ip not in ("127.0.0.1", "::1")):
+                ctx.note_remote_client(cf_ip or xff or peer_ip)
+
+        def _build_sync_meta(self, ag, cmd):
+            meta = ctx.store.get_sync_meta()
+            meta["serverTime"] = int(time.time() * 1000)
+            meta["activeJobId"] = str((cmd or {}).get("id") or "")
+            meta["jobState"] = str((ag or {}).get("state") or "standby")
+            return meta
+
+        def do_OPTIONS(self):
+            self._send_bytes(204, b"", "text/plain")
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+
+            if path in ("/", "/index.html"):
+                self._serve_static("index.html", "text/html; charset=utf-8")
+                return
+            if path == "/soc-cctv-ai.js":
+                self._serve_static("soc-cctv-ai.js", "application/javascript; charset=utf-8")
+                return
+            if path == "/health":
+                self._send_json(200, {"ok": True, "version": APP_VERSION, "host": HOST_NAME, "port": ctx.port})
+                return
+            if path == "/api/auth":
+                self._send_json(200, {
+                    "ok": True,
+                    "pinRequired": ctx.config_mgr.is_pin_enabled(),
+                    "authenticated": self._is_authenticated(),
+                    "host": HOST_NAME,
+                    "port": ctx.port,
+                    "lanUrls": ctx.lan_urls(),
+                    "version": APP_VERSION,
+                })
+                return
+
+            if not self._require_auth():
+                return
+
+            if path == "/api/live-frame.jpg":
+                data = ctx.controller.get_live_frame_bytes()
+                if not data:
+                    self._send_json(404, {"error": "No live frame yet"})
+                    return
+                self._send_bytes(200, data, "image/jpeg")
+                return
+
+            if path.startswith("/api/frame/") and path.endswith(".jpg"):
+                seq_s = path[len("/api/frame/"):-len(".jpg")]
+                if not seq_s.isdigit():
+                    self._send_json(400, {"error": "Invalid frame seq"})
+                    return
+                data = ctx.controller.get_frame_by_seq(int(seq_s))
+                if not data:
+                    self._send_json(404, {"error": "Frame not found"})
+                    return
+                self._send_bytes(200, data, "image/jpeg")
+                return
+
+            if path.startswith("/api/cam-frame/") and path.endswith(".jpg"):
+                cid = path[len("/api/cam-frame/"):-len(".jpg")]
+                if not _CAM_ID_VALID_RE.match(cid):
+                    self._send_json(400, {"error": "Invalid camera id"})
+                    return
+                data = ctx.controller.get_cam_frame_bytes(cid)
+                if not data:
+                    self._send_json(404, {"error": "Camera frame not found"})
+                    return
+                self._send_bytes(200, data, "image/jpeg")
+                return
+
+            if path.startswith("/captures/"):
+                parts = path[len("/captures/"):].split("/")
+                if len(parts) != 2:
+                    self._send_json(400, {"error": "Invalid capture path"})
+                    return
+                fpath = ctx.store.resolve_capture_path(parts[0], parts[1])
+                if not fpath or not os.path.isfile(fpath):
+                    self._send_json(404, {"error": "Capture not found"})
+                    return
+                ctype = "image/png" if fpath.lower().endswith(".png") else "image/jpeg"
+                with open(fpath, "rb") as f:
+                    self._send_bytes(200, f.read(), ctype)
+                return
+
+            if path == "/api/settings":
+                qs = parse_qs(parsed.query)
+                force_env = qs.get("check_env", ["0"])[0] == "1"
+                self._send_json(200, {
+                    "ok": True,
+                    "settings": ctx.config_mgr.get_public_settings(),
+                    "storage": ctx.store.get_storage_stats(),
+                    "lanUrls": ctx.lan_urls(),
+                    "host": HOST_NAME,
+                    "port": ctx.port,
+                    "version": APP_VERSION,
+                    "envStatus": ctx.controller.get_env_status(force=force_env),
+                    "recentLogs": ctx.controller.get_recent_logs(40),
+                    "tunnel": ctx.tunnel.get_status(),
+                })
+                return
+
+            if path == "/api/staff":
+                self._maybe_note_remote()
+                self._send_json(200, {
+                    "ok": True,
+                    "staffText": ctx.store.get_staff_text(),
+                    "staff": ctx.store.list_staff(),
+                })
+                return
+
+            self._send_json(404, {"error": "Not found"})
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+
+            if path == "/api/update-zip":
+                if not self._require_auth():
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    self._send_json(400, {"error": "ไม่พบข้อมูลไฟล์ .zip"})
+                    return
+                if length > MAX_ZIP_BYTES:
+                    self._send_json(400, {"error": f"ไฟล์ .zip มีขนาดใหญ่เกิน {MAX_ZIP_BYTES // (1024 * 1024)} MB"})
+                    return
+                raw_bytes = self.rfile.read(length)
+                try:
+                    res = apply_update_zip_bytes(raw_bytes, ctx.base_dir)
+                except ValueError as ex:
+                    self._send_json(400, {"error": str(ex)})
+                    return
+                except Exception as ex:
+                    self._send_json(500, {"error": f"อัปเดตไม่สำเร็จ: {ex}"})
+                    return
+                ctx.controller.log(f"[UPDATE] อัปเดตไฟล์ผ่าน ZIP สำเร็จ ({res['updatedCount']} ไฟล์)")
+                restarting = ctx.trigger_restart()
+                msg = "อัปเดตไฟล์สำเร็จ" + (" — กำลังรีสตาร์ทระบบอัตโนมัติ" if restarting else "")
+                self._send_json(200, {"ok": True, "restarting": restarting, "message": msg, **res})
+                return
+
+            try:
+                body = self._read_json()
+            except Exception as ex:
+                self._send_json(400, {"error": f"Invalid JSON: {ex}"})
+                return
+
+            if path == "/api/auth":
+                act = str(body.get("action") or "login")
+                if act == "logout":
+                    self._send_json(200, {"ok": True}, extra_headers={
+                        "Set-Cookie": "soc_local_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+                    })
+                    return
+                pin = str(body.get("pin") or "")
+                if not ctx.config_mgr.verify_pin(pin):
+                    self._send_json(401, {"error": "รหัส PIN ไม่ถูกต้อง"})
+                    return
+                tok = ctx.tokens.issue()
+                self._send_json(200, {"ok": True, "token": tok}, extra_headers={
+                    "Set-Cookie": f"soc_local_token={tok}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax"
+                })
+                return
+
+            if not self._require_auth():
+                return
+
+            if path == "/api/settings":
+                act = str(body.get("action") or "save")
+                if act == "cleanup":
+                    days = ctx.config_mgr.get_config().get("retention_days", 30)
+                    res = ctx.store.cleanup_old_data(days)
+                    self._send_json(200, {"ok": True, "cleanup": res, "storage": ctx.store.get_storage_stats()})
+                    return
+                if act == "install_ai":
+                    ok, msg = ctx.controller.install_ai_libs_async()
+                    self._send_json(200, {"ok": ok, "message": msg})
+                    return
+                if act == "start_tunnel":
+                    st = ctx.tunnel.start(persist=True)
+                    self._send_json(200, {
+                        "ok": True,
+                        "tunnel": st,
+                        "settings": ctx.config_mgr.get_public_settings(),
+                        "pinRequired": ctx.config_mgr.is_pin_enabled(),
+                    })
+                    return
+                if act == "stop_tunnel":
+                    st = ctx.tunnel.stop(persist=True)
+                    self._send_json(200, {
+                        "ok": True,
+                        "tunnel": st,
+                        "settings": ctx.config_mgr.get_public_settings(),
+                        "pinRequired": ctx.config_mgr.is_pin_enabled(),
+                    })
+                    return
+                if act == "check_update":
+                    manifest_url = str(
+                        body.get("manifestUrl") or ctx.config_mgr.get_config().get("update_manifest_url") or ""
+                    ).strip()
+                    if not manifest_url:
+                        self._send_json(400, {"error": "ยังไม่ได้ระบุลิงก์ manifest.json"})
+                        return
+                    try:
+                        info = check_remote_update(manifest_url, APP_VERSION)
+                    except Exception as ex:
+                        self._send_json(400, {"error": f"ตรวจสอบอัปเดตไม่สำเร็จ: {ex}"})
+                        return
+                    self._send_json(200, {"ok": True, "update": info})
+                    return
+                if act == "apply_update":
+                    manifest_url = str(
+                        body.get("manifestUrl") or ctx.config_mgr.get_config().get("update_manifest_url") or ""
+                    ).strip()
+                    if not manifest_url:
+                        self._send_json(400, {"error": "ยังไม่ได้ระบุลิงก์ manifest.json"})
+                        return
+                    try:
+                        res = download_and_apply_update(manifest_url, ctx.base_dir, APP_VERSION)
+                    except Exception as ex:
+                        self._send_json(400, {"error": f"อัปเดตจาก URL ไม่สำเร็จ: {ex}"})
+                        return
+                    ctx.controller.log(
+                        f"[UPDATE] อัปเดตเป็น v{res['latestVersion']} จาก URL สำเร็จ ({res['updatedCount']} ไฟล์)"
+                    )
+                    restarting = ctx.trigger_restart()
+                    msg = f"อัปเดตเป็น v{res['latestVersion']} สำเร็จ" + (
+                        " — กำลังรีสตาร์ทระบบอัตโนมัติ" if restarting else ""
+                    )
+                    self._send_json(200, {"ok": True, "restarting": restarting, "message": msg, **res})
+                    return
+                settings_patch = body.get("settings") if isinstance(body.get("settings"), dict) else body
+                try:
+                    updated = ctx.config_mgr.update_settings(settings_patch)
+                except ValueError as ex:
+                    self._send_json(400, {"error": str(ex)})
+                    return
+                if isinstance(settings_patch, dict) and str(settings_patch.get("pin") or "").strip():
+                    ctx.tokens.rotate()
+                self._send_json(200, {
+                    "ok": True,
+                    "settings": updated,
+                    "pinRequired": ctx.config_mgr.is_pin_enabled(),
+                })
+                return
+
+            if path == "/api/staff":
+                self._maybe_note_remote()
+                text = str(body.get("staffText") or "")
+                saved = ctx.store.save_staff_text(text)
+                self._send_json(200, {"ok": True, "count": len(saved), "staff": saved})
+                return
+
+            if path == "/api/export":
+                fmt = "csv" if str(body.get("format") or "").lower() == "csv" else "xlsx"
+                events = body.get("events") if isinstance(body.get("events"), list) else ctx.store.list_events(body.get("date") or "", limit=1000)
+                day_tag = datetime.now().strftime("%Y-%m-%d")
+                if fmt == "csv":
+                    raw = build_csv_bytes(events)
+                    self._send_bytes(200, raw, "text/csv; charset=utf-8", extra_headers={
+                        "Content-Disposition": f'attachment; filename="SOC_CCTV_AI_{day_tag}.csv"'
+                    })
+                else:
+                    raw = build_xlsx_bytes(events)
+                    self._send_bytes(200, raw, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", extra_headers={
+                        "Content-Disposition": f'attachment; filename="SOC_CCTV_AI_{day_tag}.xlsx"'
+                    })
+                return
+
+            if path == "/api/cctv-ai":
+                self._handle_cctv_ai(body)
+                return
+
+            self._send_json(404, {"error": "Not found"})
+
+        def _handle_cctv_ai(self, body):
+            action = str(body.get("action") or "")
+
+            if action == "list":
+                self._maybe_note_remote()
+                events = ctx.store.list_events(body.get("date") or "", limit=200)
+                ag, cmd, lf = ctx.controller.get_snapshot()
+                cam_frames, timeline, decisions, ctrl = ctx.controller.get_monitor_extras()
+                self._send_json(200, {
+                    "ok": True,
+                    "events": events,
+                    "count": len(events),
+                    "agentStatus": ag,
+                    "agentCommand": cmd,
+                    "liveFrame": lf,
+                    "camFrames": cam_frames,
+                    "timeline": timeline,
+                    "aiDecisions": decisions,
+                    "control": ctrl,
+                    "cameraNode": ctx.get_camera_node_status(),
+                    "syncMeta": self._build_sync_meta(ag, cmd),
+                })
+                return
+
+            if action == "live_status":
+                self._maybe_note_remote()
+                ag, cmd, lf = ctx.controller.get_snapshot()
+                cam_frames, timeline, decisions, ctrl = ctx.controller.get_monitor_extras()
+                self._send_json(200, {
+                    "ok": True,
+                    "agentStatus": ag,
+                    "agentCommand": cmd,
+                    "liveFrame": lf,
+                    "camFrames": cam_frames,
+                    "timeline": timeline,
+                    "aiDecisions": decisions,
+                    "control": ctrl,
+                    "cameraNode": ctx.get_camera_node_status(),
+                    "syncMeta": self._build_sync_meta(ag, cmd),
+                })
+                return
+
+            if action == "heartbeat":
+                raw_st = body.get("status") if isinstance(body.get("status"), dict) else body
+                ag, lf = ctx.controller.update_heartbeat(raw_st)
+                self._send_json(200, {
+                    "ok": True,
+                    "agentStatus": ag,
+                    "liveFrame": lf,
+                    "control": ctx.controller.get_runtime_control(),
+                })
+                return
+
+            if action == "control":
+                self._maybe_note_remote()
+                patch = body.get("control") if isinstance(body.get("control"), dict) else body
+                ctrl = ctx.controller.set_runtime_control(patch)
+                self._send_json(200, {"ok": True, "control": ctrl})
+                return
+
+            if action == "command":
+                self._maybe_note_remote()
+                cmd = ctx.controller.dispatch_command(body.get("command"))
+                self._send_json(200, {"ok": True, "command": cmd})
+                return
+
+            if action == "ingest":
+                ev = ctx.store.ingest_event(body.get("event"))
+                self._send_json(200, {"ok": True, "event": ev})
+                return
+
+            if action == "update":
+                self._maybe_note_remote()
+                eid = sanitize_id(body.get("id"))
+                if not eid:
+                    self._send_json(400, {"error": "ต้องระบุ id"})
+                    return
+                updated = ctx.store.update_event(eid, body.get("date") or "", body.get("patch"))
+                if not updated:
+                    self._send_json(404, {"error": "ไม่พบรายการตรวจจับนี้"})
+                    return
+                self._send_json(200, {"ok": True, "event": updated})
+                return
+
+            if action == "delete":
+                self._maybe_note_remote()
+                eid = sanitize_id(body.get("id"))
+                if not eid:
+                    self._send_json(400, {"error": "ต้องระบุ id"})
+                    return
+                deleted = ctx.store.delete_event(eid, body.get("date") or "")
+                self._send_json(200, {"ok": True, "deleted": deleted})
+                return
+
+            self._send_json(400, {"error": f"ไม่รู้จักคำสั่ง: {action}"})
+
+    return SocLocalHandler
+
+
+def create_server(host="0.0.0.0", port=8088, base_dir=None, data_dir=None, log_cb=None, on_restart=None, auto_tunnel=False):
+    base = os.path.abspath(base_dir or os.path.dirname(os.path.abspath(__file__)))
+    ctx = AppContext(base, data_dir, port, log_cb=log_cb, on_restart=on_restart)
+    httpd = ThreadingHTTPServer((host, int(port)), _make_handler(ctx))
+    # Update actual bound port (important when port=0 in tests)
+    actual_port = httpd.server_address[1]
+    ctx.port = actual_port
+    ctx.controller.local_port = actual_port
+    ctx.tunnel.local_port = actual_port
+    if auto_tunnel and ctx.config_mgr.get_config().get("tunnel_enabled"):
+        ctx.tunnel.start(persist=False)
+    return httpd, ctx
+
+
+def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    cfg_port = ConfigManager(base_dir).get_config().get("port", 8088)
+
+    ap = argparse.ArgumentParser(description="SOC Vision AI — Local Edition Server")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=cfg_port)
+    ap.add_argument("--data-dir", default=os.path.join(base_dir, "data"))
+    ap.add_argument("--headless", action="store_true", help="Run server in console without GUI")
+    ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
+    ap.add_argument("--online", action="store_true", help="Start Cloudflare Tunnel automatically")
+    args = ap.parse_args()
+
+    httpd, ctx = create_server(
+        args.host, args.port, base_dir=base_dir, data_dir=args.data_dir, log_cb=print, auto_tunnel=True
+    )
+    if args.online:
+        ctx.tunnel.start(persist=True)
+
+    def _restart_headless():
+        print("[UPDATE] กำลังรีสตาร์ทเซิร์ฟเวอร์เพื่อใช้เวอร์ชันใหม่ (คงลิงก์ Cloudflare เดิม)...", flush=True)
+        try:
+            ctx.shutdown(keep_tunnel=True)
+        except Exception:
+            pass
+        try:
+            httpd.server_close()
+        except Exception:
+            pass
+        spawn_delayed_relaunch(base_dir, headless=True, port=ctx.port, data_dir=ctx.data_dir)
+        os._exit(0)
+
+    ctx._on_restart = _restart_headless
+    local_url = f"http://localhost:{ctx.port}"
+    print(f"=== SOC Vision AI Local Edition v{APP_VERSION} ===", flush=True)
+    print(f"  Local : {local_url}", flush=True)
+    for u in ctx.lan_urls():
+        print(f"  LAN   : {u}", flush=True)
+    print(f"  Data  : {ctx.data_dir}", flush=True)
+    print("  Press Ctrl+C to stop.", flush=True)
+
+    if not args.no_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(local_url)).start()
+
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[SHUTDOWN] Stopping SOC Vision AI Local Server...", flush=True)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        ctx.shutdown()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,17 @@
+{
+  "nvr_ip": "192.168.25.205",
+  "rtsp_port": 554,
+  "nvr_user": "admin",
+  "nvr_pass": "",
+  "playback_tz_shift_hours": 0,
+  "sample_interval_sec": 0.7,
+  "yolo_model": "yolo11n.pt",
+  "port": 8088,
+  "retention_days": 30,
+  "preview_interval_sec": 1.0,
+  "pin_hash": "",
+  "update_manifest_url": "https://github.com/Tube2322/soc-vision-ai-local/releases/latest/download/manifest.json",
+  "tunnel_enabled": false,
+  "tunnel_token": "",
+  "tunnel_custom_url": ""
+}
