@@ -363,6 +363,17 @@ class IntelligenceDB:
             })
         return out
 
+    def get_outbound_weights(self, src_cam):
+        cid = str(src_cam or "").strip()
+        if not cid:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT to_cam, count, avg_sec FROM camera_transitions WHERE from_cam = ?",
+                (cid,),
+            ).fetchall()
+        return {str(r[0]): (int(r[1]), float(r[2])) for r in rows}
+
     def get_summary(self):
         with self._lock:
             rep_n = int(self._conn.execute("SELECT COUNT(*) FROM study_reports").fetchone()[0])

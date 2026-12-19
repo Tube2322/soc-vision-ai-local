@@ -26,19 +26,29 @@ import requests
 import torch
 from ultralytics import YOLO
 
-from nvr_cameras import CameraRoleLearner, DEFAULT_CAMERAS, PINNED_ENTRANCE_CAMS, load_camera_registry
+from nvr_cameras import (
+    CameraRoleLearner,
+    DEFAULT_CAMERAS,
+    NvrAlertStreamListener,
+    PINNED_ENTRANCE_CAMS,
+    load_camera_registry,
+    search_nvr_motion_windows,
+)
 from soc_intelligence import IntelligenceDB, MotionGate, PersonReIDEmbedder, PersonRelayMesh
 from soc_vision_reid import (
     AdaptiveSpeedController,
     CaptureDedupMemory,
     CooperativeMesh,
     CpuLoadGuard,
+    EntranceZoneFilter,
     IncomingVehicleFilter,
+    PlateVoteBuffer,
     SyncClockController,
     ThaiPlateLocator,
     VehicleHuntQueue,
     VerificationAuditTracker,
     check_spawn_at_door,
+    compute_crop_sharpness,
     enhance_plate_crop,
     extract_brand_model_from_ocr,
     extract_outfit_thai,
@@ -155,6 +165,28 @@ def _effective_workers(requested, cap, n_cams):
     if cpu_pct >= 85.0:
         req = max(4, req // 2)
     return max(1, min(req, int(cap), max(1, int(n_cams))))
+
+
+_HW_DECODE_LOCK = threading.Lock()
+_HW_DECODE_STATE = {"disabled": False}
+
+
+def open_video_capture(url, hw_decode=True):
+    """Try D3D11VA hardware decode on Windows first; fall back cleanly to TCP software decode."""
+    use_hw = bool(hw_decode and os.name == "nt")
+    with _HW_DECODE_LOCK:
+        if use_hw and not _HW_DECODE_STATE["disabled"]:
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|hwaccel;d3d11va"
+            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+            if cap.isOpened():
+                return cap
+            try:
+                cap.release()
+            except Exception:
+                pass
+            _HW_DECODE_STATE["disabled"] = True
+        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+        return cv2.VideoCapture(url, cv2.CAP_FFMPEG)
 AGENT_STATE = {
     "done_cams": 0,
     "total_cams": len(CAMERAS),
@@ -565,17 +597,24 @@ def match_recent_plate(ev_ts, window_sec=240):
         return best
 
 
-def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, out_dir, start_t="", end_t="", max_sec=0, count_done=True, mission="plate_person", target_plate="", target_color="", speed_mode="auto", hunt_queue=None, hunt_task=None, stop_event=None, sync_clock=None, audit_tracker=None, save_images=None):
+def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, out_dir, start_t="", end_t="", max_sec=0, count_done=True, mission="plate_person", target_plate="", target_color="", speed_mode="auto", hunt_queue=None, hunt_task=None, stop_event=None, sync_clock=None, audit_tracker=None, save_images=None, force_main_stream=False):
     if save_images is None:
         save_images = (mode in ("playback", "test"))
-    # Plate & hybrid cams use Main Stream (1) for sharp plates; park-only uses Sub Stream (2) in live mode
-    stream_code = 1 if (cam["role"] in ("plate", "hybrid") or mode == "playback") else 2
+    # Sub-Stream (2) for fast playback scouting; Main Stream (1) for forced reread, plate_only, x1, or live plate/hybrid
+    if mode == "playback":
+        stream_code = 1 if (force_main_stream or speed_mode == "1" or mission == "plate_only") else 2
+    else:
+        stream_code = 1 if (force_main_stream or cam["role"] in ("plate", "hybrid")) else 2
     url = build_rtsp_url(cfg, cam["ch"], mode, stream_code, start_dt, end_dt)
     cam_label = f"{cam['id']} (D{cam['ch']})"
-    print(f"[START] {cam_label} · {cam['role']} -> {mode} (speed={speed_mode})", flush=True)
+    print(f"[START] {cam_label} · {cam['role']} -> {mode} (s{stream_code}, speed={speed_mode})", flush=True)
     send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, f"กำลังสแกนกล้อง {cam_label}", cam_id=cam["id"])
 
-    cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+    cap = open_video_capture(url)
+    if not cap.isOpened() and stream_code == 2:
+        stream_code = 1
+        url = build_rtsp_url(cfg, cam["ch"], mode, stream_code, start_dt, end_dt)
+        cap = open_video_capture(url)
     if not cap.isOpened():
         msg = f"เปิดกล้อง {cam_label} ไม่ได้ (เช็กรหัส NVR หรือช่วงเวลา)"
         print(f"[ERR] {msg}", flush=True)
@@ -603,6 +642,8 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
     active_cars = {}
     active_persons = {}
     incoming_filter = IncomingVehicleFilter(enabled=bool(cfg.get("incoming_only", True)), cam_role=cam["role"])
+    entrance_roi = EntranceZoneFilter(cam["id"])
+    plate_voter = PlateVoteBuffer()
     last_wall = 0.0
     last_pause_hb = 0.0
     last_burst_rewind_ts = -1e9
@@ -774,8 +815,10 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                     cars.append((tid, box))
                     car_tracks.append((tid, box, int(cls)))
 
-        # Ignore already-parked stationary cars so AI only tracks newly entering vehicles & fast-forwards empty lots
+        # Ignore already-parked stationary cars & outside public road / wrong-way departing cars at FD-OD-5-8
         car_tracks, _parked_ignored = incoming_filter.filter_tracks(car_tracks, stream_frame_idx, sim_ts)
+        car_tracks, _roi_ignored = entrance_roi.filter_tracks(car_tracks, fw, fh)
+        _parked_ignored += _roi_ignored
         if _parked_ignored:
             with status_lock:
                 AGENT_STATE["parked_ignored"] += int(_parked_ignored)
@@ -978,15 +1021,23 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
             need_sec = 0.5 if (mission == "plate_only" or cam["role"] == "plate") else 2.2
             if not st["saved_car"] and elapsed >= need_sec:
                 should_ocr = (mission == "plate_only") or (cam["role"] in ("plate", "hybrid"))
-                plate, conf, brand_model = read_plate(reader, frame, box) if should_ocr else ("", 0, "")
                 bx1, by1, bx2, by2 = [int(v) for v in box]
+                car_crop = frame[max(0, by1):min(fh, by2), max(0, bx1):min(fw, bx2)]
+                sharpness = compute_crop_sharpness(car_crop) if should_ocr else 100.0
+                if should_ocr and sharpness < 28.0 and elapsed < 2.0 and mission != "plate_only":
+                    continue
+                plate, conf, brand_model = read_plate(reader, frame, box) if should_ocr else ("", 0, "")
+                if should_ocr and plate:
+                    plate_voter.add(tid, plate, conf, sharpness)
+                    v_plate, v_conf = plate_voter.best(tid)
+                    if v_plate:
+                        plate, conf = v_plate, v_conf
                 cy1 = max(0, by1 + int((by2 - by1) * 0.25))
                 cy2 = min(fh, by1 + int((by2 - by1) * 0.75))
                 cx1 = max(0, bx1 + int((bx2 - bx1) * 0.20))
                 cx2 = min(fw, bx1 + int((bx2 - bx1) * 0.80))
                 v_type = format_vehicle_label(cls_id, box, brand_model=brand_model)
                 v_color = detect_color_thai(frame[cy1:cy2, cx1:cx2])
-                car_crop = frame[max(0, by1):min(fh, by2), max(0, bx1):min(fw, bx2)]
                 dt_obj = datetime.fromtimestamp(sim_ts)
                 ts_tag = dt_obj.strftime("%Y%m%d_%H%M%S")
                 car_path = ""
@@ -1436,6 +1487,14 @@ def main():
                 pinned_ids = {p["id"] for p in pinned_entrances}
                 stage1 = pinned_entrances
                 stage2 = [c for c in selected_cams if c["id"] not in pinned_ids]
+                motion_slices = search_nvr_motion_windows(
+                    cfg.get("nvr_ip", ""), cfg.get("nvr_user", "admin"), cfg.get("nvr_pass", ""),
+                    pinned_entrances[0]["ch"], start_dt, end_dt,
+                )
+                if motion_slices:
+                    slices = motion_slices
+                    total_slices = len(slices)
+                    print(f"[ISAPI-VMD] พบช่วงความเคลื่อนไหว {total_slices} ช่วงบน {pinned_entrances[0]['id']} (ข้ามช่วงถนนว่างอัตโนมัติ)", flush=True)
             else:
                 stage1 = [c for c in selected_cams if c["role"] in ("plate", "hybrid")]
                 stage2 = [c for c in selected_cams if c["role"] == "park"]
@@ -1462,9 +1521,11 @@ def main():
 
                     # Immediately hunt any vehicles seen in this synchronized 5-minute epoch (merging overlapping convoys)
                     if stage2:
+                        topo_w = INTEL_DB.get_outbound_weights(stage1[0]["id"]) if (INTEL_DB is not None and stage1) else None
                         raw_tasks = epoch_queue.build_hunt_plan(
                             stage2, sl_s, min(end_dt.timestamp(), sl_e + 180.0),
                             lead_sec=0.0, follow_sec=180.0, target_plate=args.target_plate,
+                            topology_weights=topo_w,
                         )
                         for t_item in raw_tasks:
                             hunt_queue.add_sighting(t_item["plate"], t_item["entryCam"], t_item["entryTs"], vehicle_key=t_item["vehicleKey"])
@@ -1569,7 +1630,8 @@ def main():
                         rt["cams"][0], cfg, YOLO(resolved_model_path, task="detect"), reader, "playback", args.date,
                         v_ws, v_we, out_dir, v_ws.strftime("%H:%M"), v_we.strftime("%H:%M"),
                         0, False, args.mission, args.target_plate, args.target_color,
-                        rt["speedMode"], None, None, None, None, None,
+                        rt["speedMode"], None, None, None, None, None, None,
+                        (rt["kind"] == "reread_plate"),
                     )
                 elif rt["kind"] == "missed_hunt_wide":
                     v_stop = threading.Event()
@@ -1628,18 +1690,33 @@ def main():
                 for f in futs:
                     f.result()
         else:
-            # Cooperative priority-relay live scheduler on CPU: alerted zones' parking cams engage within ~12s
+            # Cooperative priority-relay live scheduler on CPU + NVR6 ISAPI alertStream wakeups
+            ch_to_cam = {int(c["ch"]): c["id"] for c in selected_cams}
+            alert_listener = None
+            if cfg.get("nvr_pass"):
+                def _on_nvr_alert(ch_num, ev_type):
+                    cid = ch_to_cam.get(int(ch_num))
+                    if cid and MESH is not None:
+                        MESH.record_alert(cid)
+                alert_listener = NvrAlertStreamListener(
+                    cfg.get("nvr_ip", ""), cfg.get("nvr_user", "admin"), cfg.get("nvr_pass", ""), _on_nvr_alert
+                )
+                alert_listener.start()
             patrol_workers = _effective_workers(args.workers, 10, len(selected_cams))
             patrol_sec = 12
             cursor = 0
-            while True:
-                if AGENT_STATE["duration_min"] > 0 and (time.time() * 1000.0 - AGENT_STATE["started_at"]) >= AGENT_STATE["duration_min"] * 60000.0:
-                    break
-                batch, cursor = MESH.pick_priority_batch(selected_cams, batch_size=patrol_workers, cursor=cursor)
-                with ThreadPoolExecutor(max_workers=len(batch)) as ex:
-                    futs = [ex.submit(process_camera, cam, cfg, YOLO(resolved_model_path, task="detect"), reader, "live", args.date, None, None, out_dir, "", "", patrol_sec, False, args.mission, args.target_plate, args.target_color, args.speed_mode, None, None, None, None, None, False) for cam in batch]
-                    for f in futs:
-                        f.result()
+            try:
+                while True:
+                    if AGENT_STATE["duration_min"] > 0 and (time.time() * 1000.0 - AGENT_STATE["started_at"]) >= AGENT_STATE["duration_min"] * 60000.0:
+                        break
+                    batch, cursor = MESH.pick_priority_batch(selected_cams, batch_size=patrol_workers, cursor=cursor)
+                    with ThreadPoolExecutor(max_workers=len(batch)) as ex:
+                        futs = [ex.submit(process_camera, cam, cfg, YOLO(resolved_model_path, task="detect"), reader, "live", args.date, None, None, out_dir, "", "", patrol_sec, False, args.mission, args.target_plate, args.target_color, args.speed_mode, None, None, None, None, None, False) for cam in batch]
+                        for f in futs:
+                            f.result()
+            finally:
+                if alert_listener is not None:
+                    alert_listener.stop()
         if AGENT_STATE["duration_min"] > 0:
             if int(AGENT_STATE["frames_processed"]) == 0:
                 err_msg = f"❌ ดูสดไม่ได้: เปิดภาพจาก NVR6 ไม่สำเร็จ (0 เฟรม, ล้มเหลว {AGENT_STATE['cams_failed']} ครั้ง) — {AGENT_STATE['last_error'] or 'ตรวจสาย LAN / รหัสผ่าน NVR6'}"

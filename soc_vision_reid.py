@@ -1059,6 +1059,12 @@ class CooperativeMesh:
                 })
             return out
 
+    def record_alert(self, cam_id):
+        zk = CAMERA_ZONE_MAP.get(str(cam_id or "").strip().upper())
+        if zk:
+            with self._lock:
+                self.zone_alerts[zk] = time.time()
+
     def pick_priority_batch(self, selected_cams, batch_size=3, cursor=0):
         """Cooperative scheduler: prioritizes parking cameras of recently alerted zones alongside entry/hybrid cams."""
         if not selected_cams:
@@ -1271,10 +1277,11 @@ class VehicleHuntQueue:
             self._items.append(entry)
             return dict(entry)
 
-    def build_hunt_plan(self, stage2_cams, clip_start_ts, clip_end_ts, lead_sec=5.0, follow_sec=180.0, target_plate=""):
+    def build_hunt_plan(self, stage2_cams, clip_start_ts, clip_end_ts, lead_sec=5.0, follow_sec=180.0, target_plate="", topology_weights=None):
         t_norm = norm_plate(target_plate)
         s2_list = list(stage2_cams or [])
         s2_by_id = {c["id"]: c for c in s2_list}
+        topo = topology_weights if isinstance(topology_weights, dict) else {}
         with self._lock:
             candidates = [dict(it) for it in self._items]
         if t_norm:
@@ -1286,11 +1293,19 @@ class VehicleHuntQueue:
         prev_win_end = None
         c_start = float(clip_start_ts)
         c_end = float(clip_end_ts)
+        role_rank = {"park": 0, "hybrid": 1, "plate": 2, "person": 3}
+
+        def _topo_sort_key(c):
+            cid = c["id"]
+            if cid in topo:
+                cnt, avg_s = topo[cid]
+                return (0, float(avg_s), -int(cnt), int(c.get("ch", 0)))
+            return (1, float(role_rank.get(c.get("role", "hybrid"), 2)), 0, int(c.get("ch", 0)))
+
         for idx, it in enumerate(candidates, start=1):
             zone = it["zone"]
             if it.get("entryCam") in MAIN_ENTRANCE_CAMS:
-                role_rank = {"park": 0, "hybrid": 1, "plate": 2, "person": 3}
-                park_cams = sorted(s2_list, key=lambda c: (role_rank.get(c.get("role", "hybrid"), 2), int(c.get("ch", 0))))
+                park_cams = sorted(s2_list, key=_topo_sort_key)
             else:
                 park_ids = [cid for cid in ZONE_PARK_CAMS.get(zone, []) if cid in s2_by_id]
                 if not park_ids and zone:
@@ -1300,7 +1315,8 @@ class VehicleHuntQueue:
                         for cid in ZONE_PARK_CAMS.get(adj_z, []):
                             if cid in s2_by_id and cid not in park_ids:
                                 park_ids.append(cid)
-                park_cams = [s2_by_id[cid] for cid in park_ids] if park_ids else list(s2_list)
+                base_cams = [s2_by_id[cid] for cid in park_ids] if park_ids else list(s2_list)
+                park_cams = sorted(base_cams, key=_topo_sort_key) if topo else base_cams
 
             win_s = max(c_start, it["entryTs"] - float(lead_sec))
             win_e = min(c_end, it["entryTs"] + float(follow_sec))
@@ -1409,6 +1425,96 @@ def merge_convoy_hunt_tasks(tasks):
         g["plateNorm"] = g["targets"][0].get("plateNorm", "") if len(g["targets"]) == 1 else ""
         g["vehicleKey"] = g["targets"][0].get("vehicleKey", "") if len(g["targets"]) == 1 else ""
     return groups
+
+
+ENTRANCE_ROI_CONFIG = {
+    "FD-OD-5-8": {"min_by_norm": 0.38, "dir": "rtl", "apron_by_norm": 0.56},
+}
+_THAI_PLATE_RE = re.compile(r"^\d?[ก-ฮ]{1,2}\d{1,4}$")
+
+
+class EntranceZoneFilter:
+    """Filters out outside public-road traffic and wrong-way departing cars at pinned entrances."""
+
+    def __init__(self, cam_id):
+        self.cfg = ENTRANCE_ROI_CONFIG.get(str(cam_id or "").strip().upper())
+        self._first_pos = {}
+
+    def filter_tracks(self, car_tracks, fw, fh):
+        if not self.cfg or not car_tracks:
+            return car_tracks, 0
+        fw_f = max(1.0, float(fw or 1))
+        fh_f = max(1.0, float(fh or 1))
+        min_by = float(self.cfg.get("min_by_norm", 0.0))
+        want_dir = self.cfg.get("dir", "")
+        kept = []
+        ignored = 0
+        for item in car_tracks:
+            tid, box = item[0], item[1]
+            cx_n = ((float(box[0]) + float(box[2])) * 0.5) / fw_f
+            by_n = float(box[3]) / fh_f
+            if by_n < min_by:
+                ignored += 1
+                continue
+            prev = self._first_pos.get(tid)
+            if prev is None:
+                self._first_pos[tid] = (cx_n, by_n)
+            elif want_dir == "rtl" and (cx_n - prev[0]) >= 0.045:
+                ignored += 1
+                continue
+            elif want_dir == "ltr" and (prev[0] - cx_n) >= 0.045:
+                ignored += 1
+                continue
+            kept.append(item)
+        return kept, ignored
+
+
+def compute_crop_sharpness(crop_bgr):
+    """Laplacian variance sharpness score; returns 100.0 if cv2/crop unavailable."""
+    if cv2 is None or crop_bgr is None or not hasattr(crop_bgr, "size") or crop_bgr.size == 0:
+        return 100.0
+    try:
+        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY) if crop_bgr.ndim == 3 else crop_bgr
+        return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    except Exception:
+        return 100.0
+
+
+class PlateVoteBuffer:
+    """Weighted multi-frame Thai license plate consensus voter per track ID."""
+
+    def __init__(self, max_samples=5):
+        self.max_samples = max(1, int(max_samples))
+        self._buf = {}
+
+    def add(self, tid, plate, conf, sharpness=100.0):
+        pn = norm_plate(plate)
+        if not pn:
+            return
+        lst = self._buf.setdefault(tid, [])
+        lst.append((str(plate).strip(), pn, float(conf or 0.0), float(sharpness or 100.0)))
+        if len(lst) > self.max_samples:
+            lst.sort(key=lambda x: x[2] * min(2.0, max(0.5, x[3] / 100.0)), reverse=True)
+            del lst[self.max_samples:]
+
+    def best(self, tid):
+        lst = self._buf.get(tid) or []
+        if not lst:
+            return "", 0
+        scores = {}
+        display = {}
+        max_conf = {}
+        for raw, pn, conf, sharp in lst:
+            w = max(10.0, conf) * min(2.0, max(0.5, sharp / 100.0))
+            scores[pn] = scores.get(pn, 0.0) + w
+            if pn not in display or conf >= max_conf.get(pn, -1.0):
+                display[pn] = raw
+                max_conf[pn] = conf
+        for pn in list(scores.keys()):
+            if _THAI_PLATE_RE.match(pn):
+                scores[pn] += 35.0
+        win_pn = max(scores, key=lambda k: scores[k])
+        return display[win_pn], int(round(max_conf[win_pn]))
 
 
 class _WinFileTime(ctypes.Structure):

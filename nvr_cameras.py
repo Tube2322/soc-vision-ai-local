@@ -3,10 +3,12 @@ auto-classification (plate / hybrid / park / person), and persistent registry.
 Stores discovered cameras in <data_dir>/cameras.json (zero extra pip dependencies).
 """
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -620,3 +622,183 @@ class CameraRoleLearner:
         if changed > 0:
             save_camera_registry(data_dir, cams)
         return changed
+
+
+def _parse_utc_iso(raw):
+    txt = str(raw or "").strip().replace("Z", "+00:00")
+    if not txt:
+        return None
+    try:
+        dt = datetime.fromisoformat(txt)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().replace(tzinfo=None).timestamp()
+    except Exception:
+        return None
+
+
+def parse_isapi_search_windows(xml_bytes, merge_gap_sec=20.0, pad_sec=5.0, min_ts=None, max_ts=None):
+    """Parse Hikvision ISAPI ContentMgmt/search XML into merged local (start_ts, end_ts) windows."""
+    if not xml_bytes:
+        return []
+    if isinstance(xml_bytes, str):
+        xml_bytes = xml_bytes.encode("utf-8", errors="ignore")
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return []
+
+    spans = []
+    for elem in root.iter():
+        if _local_tag(elem.tag) != "searchMatchItem":
+            continue
+        s_txt = ""
+        e_txt = ""
+        for sub in elem.iter():
+            tag = _local_tag(sub.tag)
+            if tag == "startTime" and not s_txt and (sub.text or "").strip():
+                s_txt = sub.text.strip()
+            elif tag == "endTime" and not e_txt and (sub.text or "").strip():
+                e_txt = sub.text.strip()
+        s_ts = _parse_utc_iso(s_txt)
+        e_ts = _parse_utc_iso(e_txt)
+        if s_ts is not None and e_ts is not None and e_ts >= s_ts:
+            ws = s_ts - float(pad_sec)
+            we = e_ts + float(pad_sec)
+            if min_ts is not None:
+                ws = max(float(min_ts), ws)
+            if max_ts is not None:
+                we = min(float(max_ts), we)
+            if we > ws:
+                spans.append((ws, we))
+
+    if not spans:
+        return []
+    spans.sort(key=lambda x: x[0])
+    merged = [spans[0]]
+    for ws, we in spans[1:]:
+        prev_s, prev_e = merged[-1]
+        if ws <= prev_e + float(merge_gap_sec):
+            merged[-1] = (prev_s, max(prev_e, we))
+        else:
+            merged.append((ws, we))
+    return merged
+
+
+def search_nvr_motion_windows(nvr_ip, nvr_user, nvr_pass, ch, start_dt, end_dt, timeout=4.0):
+    """Query Hikvision ISAPI ContentMgmt/search for VMD/motion recording segments.
+    Returns [] if unsupported, empty, or continuous recording (>=85% coverage) so caller uses normal slices.
+    """
+    ip = str(nvr_ip or "").strip()
+    pw = str(nvr_pass or "")
+    user = str(nvr_user or "admin").strip()
+    if not ip or not pw or start_dt is None or end_dt is None:
+        return []
+    total_span = max(0.0, (end_dt - start_dt).total_seconds())
+    if total_span < 30.0:
+        return []
+
+    s_utc = (start_dt - timedelta(hours=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    e_utc = (end_dt - timedelta(hours=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    track_id = int(ch) * 100 + 1
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<CMSearchDescription>'
+        '<searchID>SOC-VISION-VMD</searchID>'
+        f'<trackIDList><trackID>{track_id}</trackID></trackIDList>'
+        f'<timeSpanList><timeSpan><startTime>{s_utc}</startTime><endTime>{e_utc}</endTime></timeSpan></timeSpanList>'
+        '<metadataList><metadataDescriptor>//recordType.meta.std-cgi.com/VMD</metadataDescriptor></metadataList>'
+        '<maxResults>200</maxResults>'
+        '<searchResultPostion>0</searchResultPostion>'
+        '</CMSearchDescription>'
+    ).encode("utf-8")
+
+    url = f"http://{ip}/ISAPI/ContentMgmt/search"
+    try:
+        mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        mgr.add_password(None, url, user, pw)
+        opener = urllib.request.build_opener(urllib.request.HTTPDigestAuthHandler(mgr))
+        req = urllib.request.Request(
+            url, data=body,
+            headers={"Content-Type": "application/xml", "User-Agent": "SOC-Vision-AI-Local"},
+            method="POST",
+        )
+        with opener.open(req, timeout=timeout) as resp:
+            xml_bytes = resp.read(2 * 1024 * 1024)
+        windows = parse_isapi_search_windows(
+            xml_bytes, min_ts=start_dt.timestamp(), max_ts=end_dt.timestamp()
+        )
+        if not windows:
+            return []
+        covered = sum(we - ws for ws, we in windows)
+        if covered >= total_span * 0.85:
+            return []
+        return windows
+    except Exception:
+        return []
+
+
+class NvrAlertStreamListener:
+    """Background daemon listening to Hikvision ISAPI alertStream for VMD/LineCrossing/Vehicle wakes."""
+
+    _ACTIVE_TYPES = {"vmd", "linedetection", "fielddetection", "vehicledetection", "anpr"}
+
+    def __init__(self, nvr_ip, nvr_user, nvr_pass, on_event):
+        self.nvr_ip = str(nvr_ip or "").strip()
+        self.nvr_user = str(nvr_user or "admin").strip()
+        self.nvr_pass = str(nvr_pass or "")
+        self.on_event = on_event
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        if not self.nvr_ip or not self.nvr_pass or self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, name="nvr-alert-stream", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def _run(self):
+        url = f"http://{self.nvr_ip}/ISAPI/Event/notification/alertStream"
+        mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        mgr.add_password(None, url, self.nvr_user, self.nvr_pass)
+        opener = urllib.request.build_opener(urllib.request.HTTPDigestAuthHandler(mgr))
+        ch_re = re.compile(r"<channelID>\s*(\d+)\s*</channelID>", re.IGNORECASE)
+        ev_re = re.compile(r"<eventType>\s*([A-Za-z0-9_]+)\s*</eventType>", re.IGNORECASE)
+        st_re = re.compile(r"<eventState>\s*([A-Za-z]+)\s*</eventState>", re.IGNORECASE)
+
+        while not self._stop.is_set():
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "SOC-Vision-AI-Local"})
+                with opener.open(req, timeout=20.0) as resp:
+                    cur_ch = 0
+                    cur_ev = ""
+                    cur_state = ""
+                    for raw_line in resp:
+                        if self._stop.is_set():
+                            break
+                        line = raw_line.decode("utf-8", errors="ignore").strip()
+                        if not line:
+                            continue
+                        m_ch = ch_re.search(line)
+                        if m_ch:
+                            cur_ch = int(m_ch.group(1))
+                        m_ev = ev_re.search(line)
+                        if m_ev:
+                            cur_ev = m_ev.group(1).lower()
+                        m_st = st_re.search(line)
+                        if m_st:
+                            cur_state = m_st.group(1).lower()
+                        if "</EventNotificationAlert>" in line:
+                            if cur_ch >= 1 and cur_ev in self._ACTIVE_TYPES and cur_state != "inactive":
+                                try:
+                                    self.on_event(cur_ch, cur_ev)
+                                except Exception:
+                                    pass
+                            cur_ch = 0
+                            cur_ev = ""
+                            cur_state = ""
+            except Exception:
+                self._stop.wait(10.0)

@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "1.9.0-local")
+        self.assertEqual(cn["version"], "2.0.0-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -1665,6 +1665,71 @@ class TestNvrCameraDiscoveryAndAngle(unittest.TestCase):
             self.assertEqual(by_id["FD-OD-6-2"]["roleSource"], "auto_learned")
             self.assertEqual(by_id["FD-OD-3-3"]["role"], "person")
             self.assertEqual(by_id["FD-OD-3-3"]["roleSource"], "auto_learned")
+
+    def test_v200_isapi_vmd_roi_direction_plate_vote_and_topology_dispatch(self):
+        from nvr_cameras import parse_isapi_search_windows
+        from soc_intelligence import IntelligenceDB
+        from soc_vision_reid import EntranceZoneFilter, PlateVoteBuffer, VehicleHuntQueue
+
+        # 1. ISAPI VMD search XML parsing & window merge
+        sample_xml = b"""
+        <CMSearchResult>
+          <matchList>
+            <searchMatchItem><timeSpan><startTime>2026-12-18T00:00:10Z</startTime><endTime>2026-12-18T00:00:25Z</endTime></timeSpan></searchMatchItem>
+            <searchMatchItem><timeSpan><startTime>2026-12-18T00:00:35Z</startTime><endTime>2026-12-18T00:00:50Z</endTime></timeSpan></searchMatchItem>
+            <searchMatchItem><timeSpan><startTime>2026-12-18T00:10:00Z</startTime><endTime>2026-12-18T00:10:20Z</endTime></timeSpan></searchMatchItem>
+          </matchList>
+        </CMSearchResult>
+        """
+        wins = parse_isapi_search_windows(sample_xml, merge_gap_sec=20.0, pad_sec=5.0)
+        self.assertEqual(len(wins), 2)
+        self.assertGreater(wins[0][1] - wins[0][0], 40.0)
+
+        # 2. FD-OD-5-8 ROI excludes outside public road (by_n < 0.38) & departing cars (left-to-right)
+        roi = EntranceZoneFilter("FD-OD-5-8")
+        kept, ign = roi.filter_tracks([
+            (1, [200, 100, 350, 220], 2),   # by_n = 220/720 = 0.305 -> public road (ignored)
+            (2, [800, 320, 960, 480], 2),   # by_n = 480/720 = 0.667 -> hospital ramp (kept, first pos)
+            (3, [400, 320, 560, 480], 2),   # departing car start
+        ], 1280, 720)
+        self.assertEqual([t[0] for t in kept], [2, 3])
+        self.assertEqual(ign, 1)
+        kept2, ign2 = roi.filter_tracks([
+            (2, [650, 320, 810, 480], 2),   # moving RTL -> entering hospital (kept)
+            (3, [500, 320, 660, 480], 2),   # moving LTR (dx = +100/1280 = +0.078) -> departing (ignored)
+        ], 1280, 720)
+        self.assertEqual([t[0] for t in kept2], [2])
+        self.assertEqual(ign2, 1)
+
+        # 3. Multi-frame weighted Thai PlateVoteBuffer
+        voter = PlateVoteBuffer()
+        voter.add(9, "1กX12", 55, sharpness=40.0)
+        voter.add(9, "1กข1234", 82, sharpness=140.0)
+        voter.add(9, "1กข1234", 78, sharpness=120.0)
+        best_p, best_c = voter.best(9)
+        self.assertEqual(best_p, "1กข1234")
+        self.assertEqual(best_c, 82)
+
+        # 4. Topology Priority Dispatch orders learned fast/frequent destination cameras first
+        with tempfile.TemporaryDirectory() as td:
+            idb = IntelligenceDB(td)
+            try:
+                idb.record_transition("FD-OD-5-8", "FD-OD-6-1", 22.0)
+                idb.record_transition("FD-OD-5-8", "FD-OD-2-3", 65.0)
+                topo_w = idb.get_outbound_weights("FD-OD-5-8")
+                self.assertIn("FD-OD-6-1", topo_w)
+                q = VehicleHuntQueue()
+                q.add_sighting("1กข1234", "FD-OD-5-8", 1000.0)
+                cams = [
+                    {"id": "FD-OD-1-3", "ch": 3, "role": "park", "zone": "Z1"},
+                    {"id": "FD-OD-2-3", "ch": 12, "role": "park", "zone": "Z2"},
+                    {"id": "FD-OD-6-1", "ch": 34, "role": "hybrid", "zone": "Z6"},
+                ]
+                plan = q.build_hunt_plan(cams, 900.0, 1400.0, topology_weights=topo_w)
+                ordered_ids = [c["id"] for c in plan[0]["parkCams"]]
+                self.assertEqual(ordered_ids, ["FD-OD-6-1", "FD-OD-2-3", "FD-OD-1-3"])
+            finally:
+                idb.close()
 
 
 class TestIntelligenceAndPersonRelay(unittest.TestCase):
