@@ -628,6 +628,13 @@
     var editDraft = { plate: '', staffName: '', note: '' };
     var selectedId = '';
     var lightboxEv = null;
+    var storyboardEv = null;
+    var roiModalOpen = false;
+    var roiCamId = '';
+    var roiDrawMode = 'exclude';
+    var roiDraftPts = [];
+    var cameraZones = {};
+    var fpZones = [];
     var destroyed = false;
     var lastLiveSig = '';
     var lastStructSig = '';
@@ -1808,6 +1815,7 @@
           }
           return '<button type="button" class="scai-btn" data-scai="quick-update" ' + (updateBusy ? 'disabled' : '') + ' title="อัปเดตเวอร์ชันทันที (กดแล้วเปลี่ยนเลย ตั้งค่าทุกอย่างเหมือนเดิม)">⬆️ อัปเดต</button>';
         })()
+        + '<button type="button" class="scai-btn ' + (roiModalOpen ? 'soft' : '') + '" data-scai="open-roi">📐 โซน ROI</button>'
         + '<button type="button" class="scai-btn ' + (showAgentDrawer ? 'soft' : '') + '" data-scai="toggle-agent">⚙️ ตั้งค่า NVR6</button>'
         + '</div></div>';
 
@@ -2554,6 +2562,8 @@
             + '<button type="button" class="scai-btn ' + (selectedEv.status === 'verified' ? 'ok' : '') + '" data-scai="set-status" data-id="' + escapeHtml(selectedEv.id) + '" data-status="verified" style="min-height:31px;padding:0 10px;">✓ ยืนยันถูกต้อง</button>'
             + '<button type="button" class="scai-btn ' + (selectedEv.status === 'alert' ? 'warn' : '') + '" data-scai="set-status" data-id="' + escapeHtml(selectedEv.id) + '" data-status="alert" style="min-height:31px;padding:0 10px;">⚑ แจ้งตรวจ</button>'
             + '<button type="button" class="scai-btn" data-scai="open-edit" data-id="' + escapeHtml(selectedEv.id) + '" style="min-height:31px;padding:0 10px;">✎ แก้ไข</button>'
+            + '<button type="button" class="scai-btn soft" data-scai="open-storyboard" data-id="' + escapeHtml(selectedEv.id) + '" style="min-height:31px;padding:0 10px;">📋 สรุปเส้นทาง</button>'
+            + (!demoMode ? ('<button type="button" class="scai-btn warn" data-scai="mark-fp" data-id="' + escapeHtml(selectedEv.id) + '" style="min-height:31px;padding:0 10px;" title="ลบเคสนี้และจำจุดหลอกเพื่อสอน AI ไม่ให้จับซ้ำ">🚫 จับผิด (สอน AI)</button>') : '')
             + (isAdmin && !demoMode ? ('<button type="button" class="scai-btn danger" data-scai="del-ev" data-id="' + escapeHtml(selectedEv.id) + '" style="min-height:31px;padding:0 10px;margin-left:auto;">ลบ</button>') : '')
             + '</div>';
         }
@@ -2722,6 +2732,64 @@
           + (lightboxEv.personImg ? ('<img src="' + escapeHtml(lightboxEv.personImg) + '" style="width:100%;border-radius:12px;border:1px solid var(--line-2);">') : '<div class="scai-empty">ไม่มีภาพ</div>')
           + '</div></div>'
           + (lightboxEv.note ? ('<div style="font-size:12.5px;color:var(--muted);background:var(--panel-2);padding:8px 12px;border-radius:9px;">💬 ' + escapeHtml(lightboxEv.note) + '</div>') : '')
+          + '<div style="display:flex;gap:8px;justify-content:flex-end;">'
+          + '<button type="button" class="scai-btn soft" data-scai="open-storyboard" data-id="' + escapeHtml(lightboxEv.id) + '">📋 สรุปเส้นทาง</button>'
+          + '</div>'
+          + '</div></div>';
+      } else if (storyboardEv) {
+        var sbNorm = normalizePlate(storyboardEv.plate || '');
+        var sbItems = enriched.filter(function (x) {
+          if (sbNorm) return normalizePlate(x.plate || '') === sbNorm;
+          return x.id === storyboardEv.id;
+        }).slice().sort(function (a, b) { return (a.capturedAt || 0) - (b.capturedAt || 0); });
+        if (!sbItems.length) sbItems = [storyboardEv];
+        html += '<div class="scai-modal-bg" data-scai="close-modal">'
+          + '<div class="scai-modal" data-scai="modal-box">'
+          + '<div class="scai-panel-head">'
+          + '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">'
+          + '<b style="font-size:15px;color:var(--accent);">📋 สรุปเส้นทางเหตุการณ์</b>'
+          + '<span class="scai-plate-badge">' + escapeHtml(storyboardEv.plate || 'ไม่พบป้าย') + '</span>'
+          + '<span style="font-size:12.5px;color:var(--muted);">ทั้งหมด ' + sbItems.length + ' ช็อต</span>'
+          + '</div>'
+          + '<div style="display:flex;gap:6px;">'
+          + '<button type="button" class="scai-btn primary" data-scai="print-storyboard">🖨️ พิมพ์ / บันทึก PDF</button>'
+          + '<button type="button" class="scai-btn" data-scai="close-modal">✕ ปิด</button>'
+          + '</div></div>'
+          + '<div style="display:flex;flex-direction:column;gap:12px;">'
+          + sbItems.map(function (it, idx) {
+            return '<div style="border:1px solid var(--line);border-radius:12px;padding:10px;background:#fafbfc;display:flex;flex-direction:column;gap:8px;">'
+              + '<div style="font-size:12.5px;"><b>#' + (idx + 1) + ' · ' + escapeHtml(formatTime(it.capturedAt)) + ' น.</b> · ' + escapeHtml(formatThaiDate(it.date)) + ' · ' + escapeHtml(formatRoutePath(it)) + '</div>'
+              + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;">'
+              + (it.carImg ? ('<img src="' + escapeHtml(it.carImg) + '" style="width:100%;border-radius:8px;border:1px solid var(--line-2);">') : '')
+              + (it.personImg ? ('<img src="' + escapeHtml(it.personImg) + '" style="width:100%;border-radius:8px;border:1px solid var(--line-2);">') : '')
+              + '</div></div>';
+          }).join('')
+          + '</div></div></div>';
+      } else if (roiModalOpen) {
+        var roiCamsList = (Array.isArray(cameras) && cameras.length) ? cameras : [];
+        if (!roiCamId && roiCamsList.length) roiCamId = roiCamsList[0].id;
+        var curZone = cameraZones[roiCamId] || { include: [], exclude: [] };
+        var curFpCount = fpZones.filter(function (z) { return z.camId === roiCamId; }).length;
+        html += '<div class="scai-modal-bg" data-scai="close-modal">'
+          + '<div class="scai-modal" data-scai="modal-box">'
+          + '<div class="scai-panel-head">'
+          + '<b style="font-size:15px;color:var(--accent);">📐 วาดโซน ROI (ห้ามจับ / เฉพาะพื้นที่ใน รพ.)</b>'
+          + '<button type="button" class="scai-btn" data-scai="close-modal">✕ ปิด</button>'
+          + '</div>'
+          + '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">'
+          + '<select class="scai-input" data-scai="roi-cam-select" style="width:auto;min-width:190px;">'
+          + roiCamsList.map(function (c) {
+            return '<option value="' + escapeHtml(c.id) + '"' + (c.id === roiCamId ? ' selected' : '') + '>' + escapeHtml(c.id + ' (D' + (c.ch || '') + ')') + '</option>';
+          }).join('')
+          + '</select>'
+          + '<button type="button" class="scai-btn ' + (roiDrawMode === 'exclude' ? 'danger' : '') + '" data-scai="roi-mode" data-mode="exclude">🚫 วาดโซนห้ามจับ (แดง)</button>'
+          + '<button type="button" class="scai-btn ' + (roiDrawMode === 'include' ? 'ok' : '') + '" data-scai="roi-mode" data-mode="include">✅ วาดโซนจับเฉพาะ (เขียว)</button>'
+          + '<button type="button" class="scai-btn" data-scai="roi-close-poly"' + (roiDraftPts.length < 3 ? ' disabled' : '') + '>✓ ปิดกรอบ (' + roiDraftPts.length + ' จุด)</button>'
+          + '<button type="button" class="scai-btn" data-scai="roi-clear">🗑️ ล้างโซน</button>'
+          + '<button type="button" class="scai-btn primary" data-scai="roi-save">💾 บันทึกโซน</button>'
+          + '</div>'
+          + '<div style="font-size:11.5px;color:var(--muted);">คลิกบนภาพเพื่อปักจุดรอบกรอบ (≥3 จุด) แล้วกด <b>✓ ปิดกรอบ</b> และ <b>💾 บันทึกโซน</b> · ปัจจุบัน: ห้ามจับ ' + (curZone.exclude || []).length + ' กรอบ · จับเฉพาะ ' + (curZone.include || []).length + ' กรอบ · จุดหลอกที่สอน AI ' + curFpCount + ' จุด</div>'
+          + '<canvas data-scai="roi-canvas" width="640" height="360" style="width:100%;max-width:760px;height:auto;border-radius:10px;border:1px solid var(--line-2);background:#0f172a;cursor:crosshair;align-self:center;"></canvas>'
           + '</div></div>';
       }
 
@@ -3111,9 +3179,180 @@
       });
       Array.prototype.forEach.call(container.querySelectorAll('[data-scai="close-modal"]'), function (b) {
         b.addEventListener('click', function (e) {
-          if (e.target === b || b.tagName === 'BUTTON') { lightboxEv = null; liveLightbox = false; render(); }
+          if (e.target === b || b.tagName === 'BUTTON') { lightboxEv = null; liveLightbox = false; storyboardEv = null; roiModalOpen = false; roiDraftPts = []; render(); }
         });
       });
+
+      var openRoiBtn = container.querySelector('[data-scai="open-roi"]');
+      if (openRoiBtn) openRoiBtn.addEventListener('click', async function () {
+        roiModalOpen = true;
+        roiDraftPts = [];
+        try {
+          var rz = await fetch('/api/camera-zones', { credentials: 'same-origin' });
+          if (rz.ok) {
+            var jd = await rz.json();
+            cameraZones = jd.zones || {};
+            fpZones = Array.isArray(jd.falsePositives) ? jd.falsePositives : [];
+          }
+        } catch (_) {}
+        render();
+      });
+
+      Array.prototype.forEach.call(container.querySelectorAll('[data-scai="open-storyboard"]'), function (b) {
+        b.addEventListener('click', function () {
+          lightboxEv = null;
+          storyboardEv = findEv(b.getAttribute('data-id'));
+          render();
+        });
+      });
+
+      var printSbBtn = container.querySelector('[data-scai="print-storyboard"]');
+      if (printSbBtn && storyboardEv) printSbBtn.addEventListener('click', function () {
+        var sbNormP = normalizePlate(storyboardEv.plate || '');
+        var sbList = enriched.filter(function (x) {
+          return sbNormP ? (normalizePlate(x.plate || '') === sbNormP) : (x.id === storyboardEv.id);
+        }).slice().sort(function (a, b) { return (a.capturedAt || 0) - (b.capturedAt || 0); });
+        if (!sbList.length) sbList = [storyboardEv];
+        var win = window.open('', '_blank', 'width=960,height=760');
+        if (!win) { onFlash('กรุณาอนุญาต Pop-up เพื่อพิมพ์รายงาน'); return; }
+        var pHtml = '<!doctype html><html><head><meta charset="utf-8"><title>SOC Storyboard - ' + escapeHtml(storyboardEv.plate || '') + '</title>'
+          + '<style>body{font-family:sans-serif;padding:18px;color:#0f172a}img{max-width:48%;border:1px solid #cbd5e1;border-radius:6px;margin-right:6px}.card{border:1px solid #cbd5e1;border-radius:8px;padding:10px;margin-bottom:12px;page-break-inside:avoid}</style></head><body>'
+          + '<h2>รายงานสรุปเส้นทาง: ' + escapeHtml(storyboardEv.plate || 'ไม่พบป้าย') + ' (' + sbList.length + ' ช็อต)</h2>'
+          + sbList.map(function (it, i) {
+            return '<div class="card"><b>#' + (i + 1) + ' · ' + escapeHtml(formatTime(it.capturedAt)) + ' น. (' + escapeHtml(formatThaiDate(it.date)) + ')</b><div>' + escapeHtml(formatRoutePath(it)) + '</div><div style="margin-top:8px;">'
+              + (it.carImg ? ('<img src="' + escapeHtml(it.carImg) + '">') : '')
+              + (it.personImg ? ('<img src="' + escapeHtml(it.personImg) + '">') : '')
+              + '</div></div>';
+          }).join('')
+          + '</body></html>';
+        win.document.open(); win.document.write(pHtml); win.document.close();
+        setTimeout(function () { try { win.print(); } catch (_) {} }, 250);
+      });
+
+      Array.prototype.forEach.call(container.querySelectorAll('[data-scai="mark-fp"]'), function (b) {
+        b.addEventListener('click', async function () {
+          var ev = findEv(b.getAttribute('data-id'));
+          if (!ev) return;
+          try {
+            var rf = await fetch('/api/events/feedback', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                id: ev.id, date: ev.date, action: 'false_positive',
+                camId: ev.parkCam || ev.entryCam || '', kind: ev.personImg ? 'person' : 'car',
+                reason: 'ผู้ใช้กดจับผิดจากหน้ามอนิเตอร์'
+              })
+            });
+            if (!rf.ok) throw new Error('HTTP ' + rf.status);
+            events = events.filter(function (x) { return x.id !== ev.id; });
+            render();
+            onFlash('✓ ลบเคสและบันทึกจุดหลอกเพื่อสอน AI แล้ว');
+          } catch (err) {
+            onFlash('บันทึกจับผิดไม่สำเร็จ: ' + (err && err.message ? err.message : 'error'));
+          }
+        });
+      });
+
+      if (roiModalOpen) {
+        var rSel = container.querySelector('[data-scai="roi-cam-select"]');
+        if (rSel) rSel.addEventListener('change', function () { roiCamId = rSel.value; roiDraftPts = []; render(); });
+        Array.prototype.forEach.call(container.querySelectorAll('[data-scai="roi-mode"]'), function (mb) {
+          mb.addEventListener('click', function () { roiDrawMode = mb.getAttribute('data-mode'); roiDraftPts = []; render(); });
+        });
+        var rClosePoly = container.querySelector('[data-scai="roi-close-poly"]');
+        if (rClosePoly) rClosePoly.addEventListener('click', function () {
+          if (roiDraftPts.length < 3 || !roiCamId) return;
+          var z = cameraZones[roiCamId] ? { include: (cameraZones[roiCamId].include || []).slice(), exclude: (cameraZones[roiCamId].exclude || []).slice() } : { include: [], exclude: [] };
+          z[roiDrawMode].push(roiDraftPts.slice());
+          cameraZones[roiCamId] = z;
+          roiDraftPts = [];
+          render();
+        });
+        var rClear = container.querySelector('[data-scai="roi-clear"]');
+        if (rClear) rClear.addEventListener('click', async function () {
+          if (!roiCamId) return;
+          delete cameraZones[roiCamId];
+          roiDraftPts = [];
+          try {
+            await fetch('/api/camera-zones', {
+              method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'clear', camId: roiCamId })
+            });
+            onFlash('✓ ล้างโซนกล้อง ' + roiCamId + ' แล้ว');
+          } catch (_) {}
+          render();
+        });
+        var rSave = container.querySelector('[data-scai="roi-save"]');
+        if (rSave) rSave.addEventListener('click', async function () {
+          if (!roiCamId) return;
+          var z = cameraZones[roiCamId] || { include: [], exclude: [] };
+          try {
+            var rs = await fetch('/api/camera-zones', {
+              method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ camId: roiCamId, include: z.include || [], exclude: z.exclude || [] })
+            });
+            if (!rs.ok) throw new Error('HTTP ' + rs.status);
+            var js = await rs.json();
+            cameraZones = js.zones || cameraZones;
+            onFlash('✓ บันทึกโซน ROI กล้อง ' + roiCamId + ' แล้ว');
+          } catch (err) {
+            onFlash('บันทึกโซนไม่สำเร็จ: ' + (err && err.message ? err.message : 'error'));
+          }
+          render();
+        });
+        var rCanvas = container.querySelector('[data-scai="roi-canvas"]');
+        if (rCanvas && rCanvas.getContext) {
+          var rctx = rCanvas.getContext('2d');
+          var drawRoiCanvas = function (bgImg) {
+            rctx.clearRect(0, 0, rCanvas.width, rCanvas.height);
+            rctx.fillStyle = '#0f172a';
+            rctx.fillRect(0, 0, rCanvas.width, rCanvas.height);
+            if (bgImg) { try { rctx.drawImage(bgImg, 0, 0, rCanvas.width, rCanvas.height); } catch (_) {} }
+            var zc = cameraZones[roiCamId] || { include: [], exclude: [] };
+            var drawPolys = function (polys, stroke, fill) {
+              (polys || []).forEach(function (poly) {
+                if (!poly || poly.length < 3) return;
+                rctx.beginPath();
+                poly.forEach(function (pt, idx) {
+                  var px = pt[0] * rCanvas.width, py = pt[1] * rCanvas.height;
+                  if (idx === 0) rctx.moveTo(px, py); else rctx.lineTo(px, py);
+                });
+                rctx.closePath(); rctx.fillStyle = fill; rctx.fill(); rctx.strokeStyle = stroke; rctx.lineWidth = 2; rctx.stroke();
+              });
+            };
+            drawPolys(zc.include, '#22c55e', 'rgba(34,197,94,0.18)');
+            drawPolys(zc.exclude, '#ef4444', 'rgba(239,68,68,0.22)');
+            if (roiDraftPts.length > 0) {
+              rctx.beginPath();
+              roiDraftPts.forEach(function (pt, idx) {
+                var px = pt[0] * rCanvas.width, py = pt[1] * rCanvas.height;
+                if (idx === 0) rctx.moveTo(px, py); else rctx.lineTo(px, py);
+              });
+              rctx.strokeStyle = roiDrawMode === 'include' ? '#4ade80' : '#f87171';
+              rctx.lineWidth = 2; rctx.stroke();
+              roiDraftPts.forEach(function (pt) {
+                rctx.fillStyle = '#fff';
+                rctx.fillRect(pt[0] * rCanvas.width - 3, pt[1] * rCanvas.height - 3, 6, 6);
+              });
+            }
+          };
+          var bgSrc = (camFrames && camFrames[roiCamId] && camFrames[roiCamId].img) ? camFrames[roiCamId].img : ((liveFrame && liveFrame.img) ? liveFrame.img : '');
+          if (bgSrc) {
+            var im = new Image();
+            im.onload = function () { drawRoiCanvas(im); };
+            im.src = bgSrc;
+          }
+          drawRoiCanvas(null);
+          rCanvas.addEventListener('click', function (ev) {
+            var rect = rCanvas.getBoundingClientRect();
+            var nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / (rect.width || 1)));
+            var ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / (rect.height || 1)));
+            roiDraftPts.push([Math.round(nx * 10000) / 10000, Math.round(ny * 10000) / 10000]);
+            render();
+          });
+        }
+      }
 
       Array.prototype.forEach.call(container.querySelectorAll('[data-scai="set-status"]'), function (b) {
         b.addEventListener('click', function () {
@@ -3141,8 +3380,16 @@
       var saveEditBtn = container.querySelector('[data-scai="save-edit"]');
       if (saveEditBtn) saveEditBtn.addEventListener('click', function () {
         var ev = findEv(saveEditBtn.getAttribute('data-id'));
+        var oldPlate = ev ? (ev.plate || '') : '';
+        var newPlate = editDraft.plate || '';
         editingId = '';
-        patchEvent(ev, { plate: editDraft.plate, staffName: editDraft.staffName, isStaff: !!editDraft.staffName.trim(), note: editDraft.note });
+        patchEvent(ev, { plate: newPlate, staffName: editDraft.staffName, isStaff: !!editDraft.staffName.trim(), note: editDraft.note });
+        if (ev && !demoMode && newPlate && newPlate !== oldPlate) {
+          fetch('/api/events/feedback', {
+            method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: ev.id, date: ev.date, action: 'correct_plate', plate: newPlate })
+          }).catch(function () {});
+        }
       });
       var cancelEditBtn = container.querySelector('[data-scai="cancel-edit"]');
       if (cancelEditBtn) cancelEditBtn.addEventListener('click', function () { editingId = ''; render(); });

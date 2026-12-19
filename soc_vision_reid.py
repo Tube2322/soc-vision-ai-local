@@ -2594,3 +2594,92 @@ def preflight_nvr_rtsp(nvr_ip, rtsp_port, nvr_user, nvr_pass, cam_ch=1, mode="li
     if code == 503:
         return {"ok": False, "code": "BUSY_503", "message": "NVR6 ช่องสตรีมเต็ม (RTSP 503) — ลดจำนวนกล้องหรือลองใหม่สักครู่"}
     return {"ok": True, "code": "TCP_OK", "message": "TCP เชื่อมต่อ NVR6 ได้ (กำลังเปิดภาพผ่าน FFmpeg)"}
+
+
+def point_in_polygon(px, py, polygon):
+    """Ray-casting check for normalized point (px, py) inside polygon [[x, y], ...]."""
+    if not polygon or len(polygon) < 3:
+        return False
+    inside = False
+    n = len(polygon)
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(polygon[i][0]), float(polygon[i][1])
+        xj, yj = float(polygon[j][0]), float(polygon[j][1])
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _normalize_polygon(poly):
+    out = []
+    for pt in (poly or []):
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            try:
+                x = max(0.0, min(1.0, float(pt[0])))
+                y = max(0.0, min(1.0, float(pt[1])))
+                out.append([round(x, 4), round(y, 4)])
+            except (TypeError, ValueError):
+                continue
+    return out if len(out) >= 3 else []
+
+
+def load_camera_zones(data_dir):
+    if not data_dir:
+        return {}
+    path = os.path.join(str(data_dir), "camera_zones.json")
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_camera_zones(data_dir, zones):
+    os.makedirs(str(data_dir), exist_ok=True)
+    clean = {}
+    for cid, z in (zones or {}).items():
+        if not isinstance(z, dict):
+            continue
+        inc = [p for p in (_normalize_polygon(p) for p in (z.get("include") or [])) if p]
+        exc = [p for p in (_normalize_polygon(p) for p in (z.get("exclude") or [])) if p]
+        if inc or exc:
+            clean[str(cid).strip()] = {"include": inc, "exclude": exc}
+    path = os.path.join(str(data_dir), "camera_zones.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(clean, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return clean
+
+
+def filter_boxes_by_zones(tracks, fw, fh, cam_zones=None, fp_zones=None, kind="car"):
+    """Filter (tid, box[, cls_id]) tracks using exclude/include polygons and learned false-positive spots."""
+    if not tracks or (not cam_zones and not fp_zones):
+        return list(tracks or []), 0
+    w = max(1.0, float(fw or 1))
+    h = max(1.0, float(fh or 1))
+    inc_polys = (cam_zones or {}).get("include") or []
+    exc_polys = (cam_zones or {}).get("exclude") or []
+    fps = [z for z in (fp_zones or []) if int(z.get("hits", 1)) >= 1 and (not z.get("kind") or z.get("kind") == kind)]
+    kept = []
+    dropped = 0
+    for item in tracks:
+        box = item[1]
+        cx_n = ((float(box[0]) + float(box[2])) * 0.5) / w
+        by_n = float(box[3]) / h
+        if any(point_in_polygon(cx_n, by_n, p) for p in exc_polys):
+            dropped += 1
+            continue
+        if any(((cx_n - float(z.get("cx", -1))) ** 2 + (by_n - float(z.get("cy", -1))) ** 2) ** 0.5 <= float(z.get("radius", 0.08)) for z in fps):
+            dropped += 1
+            continue
+        if inc_polys and not any(point_in_polygon(cx_n, by_n, p) for p in inc_polys):
+            dropped += 1
+            continue
+        kept.append(item)
+    return kept, dropped

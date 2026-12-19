@@ -38,9 +38,11 @@ except ImportError:
     IntelligenceDB = None
 
 try:
-    from soc_vision_reid import VehicleMemoryDB
+    from soc_vision_reid import VehicleMemoryDB, load_camera_zones, save_camera_zones
 except ImportError:
     VehicleMemoryDB = None
+    load_camera_zones = lambda _data_dir: {}
+    save_camera_zones = lambda _data_dir, zones: {}
 from tunnel_manager import TunnelManager
 from updater import (
     MAX_ZIP_BYTES,
@@ -1499,6 +1501,16 @@ def _make_handler(ctx):
                 })
                 return
 
+            if path == "/api/camera-zones":
+                self._maybe_note_remote()
+                fps = ctx.intel_db.list_false_positives() if ctx.intel_db is not None else []
+                self._send_json(200, {
+                    "ok": True,
+                    "zones": load_camera_zones(ctx.data_dir),
+                    "falsePositives": fps,
+                })
+                return
+
             if path == "/api/staff":
                 self._maybe_note_remote()
                 self._send_json(200, {
@@ -1612,6 +1624,83 @@ def _make_handler(ctx):
                     self._send_json(400, {"ok": False, "error": msg, "brainSync": ctx.get_brain_sync_status()})
                     return
                 self._send_json(200, {"ok": True, "message": msg, "result": res, "brainSync": ctx.get_brain_sync_status()})
+                return
+
+            if path == "/api/camera-zones":
+                self._maybe_note_remote()
+                act = str(body.get("action") or "save").strip().lower()
+                cam_id = str(body.get("camId") or "").strip()
+                if act == "clear_fp":
+                    removed = ctx.intel_db.clear_false_positives(cam_id) if ctx.intel_db is not None else 0
+                    ctx.controller.log(f"[ROI] ล้างจุดหลอกที่สอน AI แล้ว ({cam_id or 'ทั้งหมด'}: {removed} จุด)")
+                    self._send_json(200, {"ok": True, "removed": removed, "falsePositives": ctx.intel_db.list_false_positives() if ctx.intel_db is not None else []})
+                    return
+                zones = load_camera_zones(ctx.data_dir)
+                if act == "clear":
+                    if cam_id:
+                        zones.pop(cam_id, None)
+                    else:
+                        zones = {}
+                    saved = save_camera_zones(ctx.data_dir, zones)
+                    ctx.controller.log(f"[ROI] ล้างโซนกล้องแล้ว ({cam_id or 'ทั้งหมด'})")
+                    self._send_json(200, {"ok": True, "zones": saved})
+                    return
+                if not cam_id:
+                    self._send_json(400, {"error": "ต้องระบุ camId"})
+                    return
+                zones[cam_id] = {
+                    "include": list(body.get("include") or []),
+                    "exclude": list(body.get("exclude") or []),
+                }
+                saved = save_camera_zones(ctx.data_dir, zones)
+                ctx.controller.log(f"[ROI] บันทึกโซนกล้อง {cam_id} สำเร็จ")
+                self._send_json(200, {"ok": True, "zones": saved})
+                return
+
+            if path == "/api/events/feedback":
+                self._maybe_note_remote()
+                act = str(body.get("action") or "").strip().lower()
+                ev_id = str(body.get("id") or "").strip()
+                date_str = sanitize_date(body.get("date") or "")
+                if act == "confirm":
+                    if not ev_id:
+                        self._send_json(400, {"error": "ต้องระบุ id"})
+                        return
+                    ev = ctx.store.update_event(ev_id, date_str, {"status": "verified"})
+                    ctx.controller.log(f"[FEEDBACK] ยืนยันถูกต้อง {ev_id}")
+                    self._send_json(200, {"ok": True, "action": act, "event": ev})
+                    return
+                if act == "correct_plate":
+                    plate = clean_str(body.get("plate") or "", 40)
+                    if not ev_id or not plate:
+                        self._send_json(400, {"error": "ต้องระบุ id และ plate"})
+                        return
+                    ev = ctx.store.update_event(ev_id, date_str, {"plate": plate, "status": "verified"})
+                    ctx.controller.log(f"[FEEDBACK] แก้ป้ายทะเบียน {ev_id} → {plate}")
+                    self._send_json(200, {"ok": True, "action": act, "event": ev})
+                    return
+                if act == "false_positive":
+                    cam_id = str(body.get("camId") or "").strip()
+                    if not cam_id and ev_id:
+                        found = ctx.store.get_event(ev_id)
+                        cam_id = str((found or {}).get("parkCam") or (found or {}).get("entryCam") or "").strip()
+                    fp_rec = None
+                    if cam_id and ctx.intel_db is not None:
+                        fp_rec = ctx.intel_db.record_false_positive(
+                            cam_id,
+                            cx=body.get("cx", 0.5),
+                            cy=body.get("cy", 0.5),
+                            radius=body.get("radius", 0.08),
+                            kind=body.get("kind", "person"),
+                            reason=body.get("reason", "ผู้ใช้กดแจ้งจับผิด"),
+                        )
+                    deleted = False
+                    if ev_id and not body.get("keepEvent"):
+                        deleted = bool(ctx.store.delete_event(ev_id, date_str))
+                    ctx.controller.log(f"[FEEDBACK] สอน AI จับผิด {cam_id or ev_id} (ลบเคส={deleted})")
+                    self._send_json(200, {"ok": True, "action": act, "falsePositive": fp_rec, "deleted": deleted})
+                    return
+                self._send_json(400, {"error": "action ต้องเป็น confirm, correct_plate หรือ false_positive"})
                 return
 
             if path == "/api/cameras/discover":

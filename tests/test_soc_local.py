@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.2.0-local")
+        self.assertEqual(cn["version"], "2.3.0-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -2692,6 +2692,111 @@ class TestBrainSyncAndVault(unittest.TestCase):
         src = inspect.getsource(spa.process_camera)
         self.assertNotIn("multi_car_rewind", src)
         self.assertNotIn('obs["rewindToTs"]', src)
+
+    def test_v230_roi_zones_event_driven_and_feedback_api(self):
+        import json
+        import urllib.request
+        import nvr_cameras as nc
+        import soc_vision_reid as svr
+        from soc_intelligence import IntelligenceDB
+        from server import create_server
+
+        # 1) Polygon ROI + learned false-positive zone filtering
+        self.assertTrue(svr.point_in_polygon(0.5, 0.5, [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]))
+        self.assertFalse(svr.point_in_polygon(0.95, 0.5, [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]))
+        with tempfile.TemporaryDirectory() as td:
+            saved = svr.save_camera_zones(td, {
+                "FD-OD-4-6": {
+                    "include": [[[0.0, 0.3], [1.0, 0.3], [1.0, 1.0], [0.0, 1.0]]],
+                    "exclude": [[[0.7, 0.3], [1.0, 0.3], [1.0, 1.0], [0.7, 1.0]]],
+                }
+            })
+            loaded = svr.load_camera_zones(td)
+            self.assertEqual(loaded, saved)
+            tracks = [
+                (1, [100, 200, 200, 300], 2),   # bottom-center (0.23, 0.83) -> inside include, outside exclude
+                (2, [500, 200, 600, 300], 2),   # bottom-center (0.86, 0.83) -> inside exclude (drop)
+                (3, [100, 10, 200, 80], 2),     # bottom-center (0.23, 0.22) -> outside include (drop)
+            ]
+            kept, dropped = svr.filter_boxes_by_zones(tracks, 640, 360, loaded["FD-OD-4-6"], [], kind="car")
+            self.assertEqual([t[0] for t in kept], [1])
+            self.assertEqual(dropped, 2)
+
+            # Learned false-positive spot drops nearby person track
+            fp_list = [{"camId": "FD-OD-4-6", "cx": 0.23, "cy": 0.83, "radius": 0.08, "kind": "person", "hits": 1}]
+            p_kept, p_drop = svr.filter_boxes_by_zones([(9, [100, 200, 200, 300])], 640, 360, None, fp_list, kind="person")
+            self.assertEqual(p_kept, [])
+            self.assertEqual(p_drop, 1)
+
+            # 2) NvrAlertStreamListener telemetry stats
+            al = nc.NvrAlertStreamListener("127.0.0.1", "admin", "pw", lambda *_a: None)
+            st = al.get_stats()
+            self.assertFalse(st["connected"])
+            self.assertEqual(st["eventsReceived"], 0)
+
+            # 3) IntelligenceDB false-positive merge-nearby
+            idb = IntelligenceDB(td)
+            try:
+                r1 = idb.record_false_positive("FD-OD-2-5", 0.40, 0.50, kind="person", reason="guard")
+                r2 = idb.record_false_positive("FD-OD-2-5", 0.42, 0.51, kind="person", reason="guard")
+                self.assertEqual(r1["id"], r2["id"])
+                self.assertEqual(r2["hits"], 2)
+                self.assertEqual(idb.get_summary()["falsePositivesCount"], 1)
+                self.assertEqual(idb.clear_false_positives("FD-OD-2-5"), 1)
+            finally:
+                idb.close()
+
+            # 4) HTTP API: GET/POST /api/camera-zones & POST /api/events/feedback
+            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            httpd, ctx = create_server(host="127.0.0.1", port=0, base_dir=base_dir, data_dir=td)
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = httpd.server_address[1]
+                tok = ctx.tokens.issue()
+                hdrs = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+                # Seed one event
+                ctx.store.ingest_event({
+                    "id": "ev_fb_1", "date": "2026-12-19", "capturedAt": 1000,
+                    "plate": "กข 1111", "entryCam": "FD-OD-4-6", "parkCam": "FD-OD-2-5",
+                })
+                # POST /api/camera-zones
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/camera-zones",
+                    data=json.dumps({"camId": "FD-OD-2-5", "include": [], "exclude": [[[0.0, 0.0], [0.2, 0.0], [0.2, 0.2]]]}).encode(),
+                    headers=hdrs, method="POST",
+                )
+                with urllib.request.urlopen(req) as resp:
+                    self.assertTrue(json.loads(resp.read())["ok"])
+                # GET /api/camera-zones
+                req_g = urllib.request.Request(f"http://127.0.0.1:{port}/api/camera-zones", headers=hdrs)
+                with urllib.request.urlopen(req_g) as resp:
+                    self.assertIn("FD-OD-2-5", json.loads(resp.read())["zones"])
+                # POST /api/events/feedback correct_plate
+                req_cp = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/events/feedback",
+                    data=json.dumps({"id": "ev_fb_1", "date": "2026-12-19", "action": "correct_plate", "plate": "ขค 9999"}).encode(),
+                    headers=hdrs, method="POST",
+                )
+                with urllib.request.urlopen(req_cp) as resp:
+                    jcp = json.loads(resp.read())
+                    self.assertTrue(jcp["ok"])
+                    self.assertEqual(jcp["event"]["plate"], "ขค 9999")
+                # POST /api/events/feedback false_positive
+                req_fp = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/events/feedback",
+                    data=json.dumps({"id": "ev_fb_1", "date": "2026-12-19", "action": "false_positive", "camId": "FD-OD-2-5", "kind": "person"}).encode(),
+                    headers=hdrs, method="POST",
+                )
+                with urllib.request.urlopen(req_fp) as resp:
+                    jfp = json.loads(resp.read())
+                    self.assertTrue(jfp["ok"])
+                    self.assertTrue(jfp["deleted"])
+                    self.assertEqual(jfp["falsePositive"]["camId"], "FD-OD-2-5")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                ctx.shutdown()
 
 
 if __name__ == "__main__":

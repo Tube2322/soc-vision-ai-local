@@ -203,6 +203,17 @@ class IntelligenceDB:
                     summary TEXT NOT NULL,
                     details_json TEXT NOT NULL DEFAULT '{}'
                 );
+                CREATE TABLE IF NOT EXISTS false_positive_zones (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cam_id TEXT NOT NULL,
+                    cx REAL NOT NULL,
+                    cy REAL NOT NULL,
+                    radius REAL NOT NULL DEFAULT 0.08,
+                    kind TEXT NOT NULL DEFAULT 'person',
+                    reason TEXT NOT NULL DEFAULT '',
+                    hits INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL
+                );
                 """
             )
             self._conn.commit()
@@ -374,15 +385,105 @@ class IntelligenceDB:
             ).fetchall()
         return {str(r[0]): (int(r[1]), float(r[2])) for r in rows}
 
+    def record_false_positive(self, cam_id, cx=0.5, cy=0.5, radius=0.08, kind="person", reason=""):
+        cid = str(cam_id or "").strip()
+        if not cid:
+            return None
+        cx_f = max(0.0, min(1.0, float(cx if cx is not None else 0.5)))
+        cy_f = max(0.0, min(1.0, float(cy if cy is not None else 0.5)))
+        rad_f = max(0.02, min(0.4, float(radius or 0.08)))
+        k_str = str(kind or "person").strip().lower()
+        r_str = str(reason or "").strip()[:160]
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, cx, cy, radius, hits FROM false_positive_zones WHERE cam_id = ? AND kind = ?",
+                (cid, k_str),
+            ).fetchall()
+            for r in rows:
+                dist = ((cx_f - float(r["cx"])) ** 2 + (cy_f - float(r["cy"])) ** 2) ** 0.5
+                if dist <= 0.06:
+                    new_hits = int(r["hits"]) + 1
+                    self._conn.execute(
+                        "UPDATE false_positive_zones SET hits=?, reason=? WHERE id=?",
+                        (new_hits, r_str or "", int(r["id"])),
+                    )
+                    self._conn.commit()
+                    return {
+                        "id": int(r["id"]), "camId": cid, "cx": float(r["cx"]),
+                        "cy": float(r["cy"]), "radius": float(r["radius"]),
+                        "kind": k_str, "reason": r_str, "hits": new_hits,
+                    }
+            cur = self._conn.execute(
+                "INSERT INTO false_positive_zones (cam_id, cx, cy, radius, kind, reason, hits, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+                (cid, round(cx_f, 4), round(cy_f, 4), round(rad_f, 4), k_str, r_str, now_ms),
+            )
+            self._conn.commit()
+            return {
+                "id": int(cur.lastrowid), "camId": cid, "cx": round(cx_f, 4),
+                "cy": round(cy_f, 4), "radius": round(rad_f, 4),
+                "kind": k_str, "reason": r_str, "hits": 1,
+            }
+
+    def get_false_positives(self, cam_id, kind=""):
+        cid = str(cam_id or "").strip()
+        if not cid:
+            return []
+        with self._lock:
+            if kind:
+                rows = self._conn.execute(
+                    "SELECT id, cam_id, cx, cy, radius, kind, reason, hits FROM false_positive_zones WHERE cam_id = ? AND kind = ? ORDER BY hits DESC, id DESC",
+                    (cid, str(kind).strip().lower()),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT id, cam_id, cx, cy, radius, kind, reason, hits FROM false_positive_zones WHERE cam_id = ? ORDER BY hits DESC, id DESC",
+                    (cid,),
+                ).fetchall()
+        return [
+            {
+                "id": int(r["id"]), "camId": str(r["cam_id"]), "cx": float(r["cx"]),
+                "cy": float(r["cy"]), "radius": float(r["radius"]),
+                "kind": str(r["kind"]), "reason": str(r["reason"]), "hits": int(r["hits"]),
+            }
+            for r in rows
+        ]
+
+    def list_false_positives(self):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, cam_id, cx, cy, radius, kind, reason, hits FROM false_positive_zones ORDER BY hits DESC, id DESC LIMIT 500"
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]), "camId": str(r["cam_id"]), "cx": float(r["cx"]),
+                "cy": float(r["cy"]), "radius": float(r["radius"]),
+                "kind": str(r["kind"]), "reason": str(r["reason"]), "hits": int(r["hits"]),
+            }
+            for r in rows
+        ]
+
+    def clear_false_positives(self, cam_id=""):
+        cid = str(cam_id or "").strip()
+        with self._lock:
+            if cid:
+                cur = self._conn.execute("DELETE FROM false_positive_zones WHERE cam_id = ?", (cid,))
+            else:
+                cur = self._conn.execute("DELETE FROM false_positive_zones")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
     def get_summary(self):
         with self._lock:
             rep_n = int(self._conn.execute("SELECT COUNT(*) FROM study_reports").fetchone()[0])
             link_n = int(self._conn.execute("SELECT COUNT(*) FROM camera_transitions").fetchone()[0])
             base_n = int(self._conn.execute("SELECT COUNT(*) FROM camera_baselines").fetchone()[0])
+            fp_n = int(self._conn.execute("SELECT COUNT(*) FROM false_positive_zones").fetchone()[0])
         return {
             "reportsCount": rep_n,
             "learnedLinks": link_n,
             "baselineCells": base_n,
+            "falsePositivesCount": fp_n,
         }
 
     def export_snapshot(self, report_limit=300):

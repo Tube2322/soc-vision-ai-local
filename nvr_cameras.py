@@ -885,6 +885,20 @@ class NvrAlertStreamListener:
         self.on_event = on_event
         self._stop = threading.Event()
         self._thread = None
+        self.connected = False
+        self.events_received = 0
+        self.last_alert_ch = 0
+        self.last_alert_type = ""
+        self.last_alert_ts = 0.0
+
+    def get_stats(self):
+        return {
+            "connected": bool(self.connected),
+            "eventsReceived": int(self.events_received),
+            "lastAlertCh": int(self.last_alert_ch),
+            "lastAlertType": str(self.last_alert_type),
+            "lastAlertTs": float(self.last_alert_ts),
+        }
 
     def start(self):
         if not self.nvr_ip or not self.nvr_pass or self._thread is not None:
@@ -908,6 +922,7 @@ class NvrAlertStreamListener:
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "SOC-Vision-AI-Local"})
                 with opener.open(req, timeout=20.0) as resp:
+                    self.connected = True
                     cur_ch = 0
                     cur_ev = ""
                     cur_state = ""
@@ -928,6 +943,10 @@ class NvrAlertStreamListener:
                             cur_state = m_st.group(1).lower()
                         if "</EventNotificationAlert>" in line:
                             if cur_ch >= 1 and cur_ev in self._ACTIVE_TYPES and cur_state != "inactive":
+                                self.events_received += 1
+                                self.last_alert_ch = cur_ch
+                                self.last_alert_type = cur_ev
+                                self.last_alert_ts = time.time()
                                 try:
                                     self.on_event(cur_ch, cur_ev)
                                 except Exception:
@@ -936,4 +955,7 @@ class NvrAlertStreamListener:
                             cur_ev = ""
                             cur_state = ""
             except Exception:
+                self.connected = False
                 self._stop.wait(10.0)
+            finally:
+                self.connected = False
