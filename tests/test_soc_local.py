@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "1.6.3-local")
+        self.assertEqual(cn["version"], "1.7.0-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -1429,6 +1429,100 @@ class TestLauncherWatchdog(unittest.TestCase):
 
         self.assertEqual(run_watchdog(["--online"], max_restarts_per_min=5, restart_delay_sec=0, runner=_run_retry), 0)
         self.assertEqual(len(calls_retry), 3)
+
+
+class TestNvrCameraDiscoveryAndAngle(unittest.TestCase):
+    def test_xml_parse_25plus_channels_and_clean_cameras_cap(self):
+        from local_store import clean_cameras
+        from nvr_cameras import parse_hikvision_channels_xml
+
+        items = []
+        for ch in range(1, 27):
+            name = f"FD-IN-3-{ch}" if ch > 18 else f"FD-OD-1-{ch}"
+            items.append(
+                f"<InputProxyChannel><id>{ch}</id><name>{name}</name><enabled>true</enabled></InputProxyChannel>"
+            )
+        xml_bytes = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<InputProxyChannelList xmlns="http://www.hikvision.com/ver20/XMLSchema">'
+            + "".join(items)
+            + "</InputProxyChannelList>"
+        ).encode("utf-8")
+
+        parsed = parse_hikvision_channels_xml(xml_bytes)
+        self.assertEqual(len(parsed), 26)
+        self.assertEqual(parsed[0]["ch"], 1)
+        self.assertEqual(parsed[-1]["name"], "FD-IN-3-26")
+
+        mixed = [f"FD-OD-1-{i}" for i in range(1, 20)] + [f"NVR6-D{i}" for i in range(20, 35)]
+        cleaned = clean_cameras(mixed)
+        self.assertEqual(len(cleaned), 34)
+        self.assertIn("NVR6-D34", cleaned)
+
+    def test_classify_all_four_angles_and_empty_name_fallback(self):
+        from nvr_cameras import classify_camera_angle
+
+        dummy = np.zeros((720, 1280, 3), dtype=np.uint8)
+        # 1. plate: close car / plate visible
+        r_plate = classify_camera_angle(
+            dummy, detections={"cars": [(100, 200, 460, 500)], "persons": [], "plate_hits": 1}
+        )
+        self.assertEqual(r_plate["role"], "plate")
+
+        # 2. hybrid: multiple mid-distance cars
+        r_hybrid = classify_camera_angle(
+            dummy,
+            detections={"cars": [(100, 200, 300, 380), (400, 220, 620, 400)], "persons": [], "plate_hits": 0},
+        )
+        self.assertEqual(r_hybrid["role"], "hybrid")
+
+        # 3. park: distant car in wide parking lot
+        r_park = classify_camera_angle(
+            dummy, detections={"cars": [(100, 200, 190, 270)], "persons": [], "plate_hits": 0}
+        )
+        self.assertEqual(r_park["role"], "park")
+
+        # 4. person: no cars, people walking
+        r_person = classify_camera_angle(
+            dummy, detections={"cars": [], "persons": [(300, 150, 380, 420)], "plate_hits": 0}
+        )
+        self.assertEqual(r_person["role"], "person")
+
+        # 5. empty scene name fallback
+        self.assertEqual(classify_camera_angle(dummy, cam_name="FD-IN-LOBBY-1", detections={"cars": [], "persons": [], "plate_hits": 0})["role"], "person")
+        self.assertEqual(classify_camera_angle(dummy, cam_name="MAIN-GATE-A", detections={"cars": [], "persons": [], "plate_hits": 0})["role"], "plate")
+
+    def test_registry_persistence_and_api_cameras_endpoint(self):
+        from nvr_cameras import load_camera_registry, save_camera_registry
+        from soc_vision_reid import CAMERA_ZONE_MAP, register_dynamic_cameras
+
+        with tempfile.TemporaryDirectory() as td:
+            cams = [
+                {"id": "FD-OD-1-1", "ch": 1, "role": "plate", "zone": "ทางเข้า โซน 1", "enabled": True},
+                {"id": "FD-IN-LOBBY-1", "ch": 22, "role": "person", "zone": "ภายใน โซน 3", "enabled": True, "angleNote": "ทางเดิน"},
+                {"id": "NVR6-D25", "ch": 25, "role": "park", "zone": "NVR6 ช่อง D25", "enabled": True},
+            ]
+            save_camera_registry(td, cams)
+            loaded = load_camera_registry(td)
+            self.assertEqual(len(loaded), 3)
+            self.assertEqual(loaded[1]["role"], "person")
+            register_dynamic_cameras(loaded)
+            self.assertEqual(CAMERA_ZONE_MAP.get("NVR6-D25"), "Z_NVR")
+
+            srv, ctx = create_server(host="127.0.0.1", port=0, base_dir=td, data_dir=td)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                with urlreq.urlopen(f"{base}/api/cameras", timeout=5) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(data["ok"])
+                self.assertEqual(len(data["cameras"]), 3)
+                self.assertIn("discovery", data)
+            finally:
+                srv.shutdown()
+                ctx.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

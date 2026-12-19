@@ -33,6 +33,7 @@ UPDATABLE_FILES = frozenset({
     "config_manager.py",
     "local_store.py",
     "xlsx_export.py",
+    "nvr_cameras.py",
     "soc_vision_reid.py",
     "soc_parking_ai.py",
     "server.py",

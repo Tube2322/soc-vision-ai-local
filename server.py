@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from config_manager import APP_VERSION, ConfigManager, get_lan_ips
 from local_store import LocalStore, clean_cameras, clean_str, sanitize_date, sanitize_id
+from nvr_cameras import discover_and_classify_all_cameras, load_camera_registry
 from tunnel_manager import TunnelManager
 from updater import (
     MAX_ZIP_BYTES,
@@ -38,7 +39,7 @@ HOST_NAME = socket.gethostname()[:40]
 NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 VALID_SPEED_MODES = ("auto", "1", "2", "4", "8", "16")
 _CAM_ID_EXTRACT_RE = re.compile(r"FD-OD-\d+-\d+", re.IGNORECASE)
-_CAM_ID_VALID_RE = re.compile(r"^[A-Za-z0-9-]{3,20}$")
+_CAM_ID_VALID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,32}$")
 _TIME_STR_RE = re.compile(r"^\d{2}:\d{2}(:\d{2})?$")
 REQUIRED_AI_PKGS = [
     ("cv2", "opencv-python"),
@@ -767,8 +768,10 @@ class JobController:
         date_str = cmd["date"]
         start_t = cmd["startTime"]
         end_t = cmd["endTime"]
-        cams = cmd["cameras"]
-        total_cams = 1 if mode == "test" else (len(cams) if cams else 18)
+        cams = [c for c in cmd["cameras"] if c != "ALL"]
+        all_enabled = [c["id"] for c in load_camera_registry(self.data_dir) if c.get("enabled", True)]
+        effective_cams = cams if cams else all_enabled
+        total_cams = 1 if mode == "test" else max(1, len(effective_cams))
         started_ms = int(time.time() * 1000)
         try:
             cfg = self.config_mgr.get_config()
@@ -794,7 +797,7 @@ class JobController:
 
             agent_script = os.path.join(self.base_dir, "soc_parking_ai.py")
             local_url = f"http://127.0.0.1:{self.local_port}/api/cctv-ai"
-            run_msg = f"กำลังเริ่มสแกน AI ({mode}) {len(cams) if cams else 18} กล้อง..."
+            run_msg = f"กำลังเริ่มสแกน AI ({mode}) {len(effective_cams)} กล้อง..."
             self.log("[RUN] " + run_msg)
             self.update_heartbeat({
                 "state": "running", "mode": mode, "mission": cmd["mission"],
@@ -862,6 +865,15 @@ class AppContext:
         self._remote_lock = threading.Lock()
         self._remote_last_seen = 0.0
         self._remote_last_ip = ""
+        self._disc_lock = threading.Lock()
+        self._disc_state = {
+            "running": False,
+            "progress": "",
+            "lastAt": 0,
+            "error": "",
+            "total": len(load_camera_registry(self.data_dir)),
+            "source": "",
+        }
         self.controller = JobController(
             self.base_dir, self.data_dir, self.config_mgr, self.store,
             self.port, self.worker_key, log_cb=log_cb,
@@ -949,6 +961,63 @@ class AppContext:
             "clientIp": last_ip,
         }
 
+    def get_cameras(self):
+        return load_camera_registry(self.data_dir)
+
+    def get_discovery_status(self):
+        with self._disc_lock:
+            return dict(self._disc_state)
+
+    def start_camera_discovery(self, max_channels=64):
+        cfg = self.config_mgr.get_config()
+        if not str(cfg.get("nvr_pass") or "").strip():
+            return False, "ยังไม่ได้ตั้งค่ารหัสผ่าน NVR6 — เปิด '⚙️ ตั้งค่า NVR6' ก่อนสแกนกล้อง"
+        with self._disc_lock:
+            if self._disc_state.get("running"):
+                return True, "กำลังสแกนกล้องใน NVR6 อยู่..."
+            self._disc_state.update({
+                "running": True,
+                "progress": "กำลังเริ่มค้นหากล้องทั้งหมดบน NVR6...",
+                "error": "",
+            })
+
+        def _prog(msg):
+            with self._disc_lock:
+                self._disc_state["progress"] = str(msg or "")[:180]
+
+        def _run():
+            try:
+                res = discover_and_classify_all_cameras(
+                    cfg, self.data_dir, max_channels=max_channels, progress_cb=_prog
+                )
+                by_r = res.get("byRole") or {}
+                summary = (
+                    f"พบ {res['total']} กล้อง · แบ่งมุมอัตโนมัติ: ป้าย {by_r.get('plate', 0)} / "
+                    f"ผสม {by_r.get('hybrid', 0)} / จอด {by_r.get('park', 0)} / บุคคล {by_r.get('person', 0)}"
+                )
+                self.controller.log(f"[CAM] {summary} ({res.get('source', '')})")
+                with self._disc_lock:
+                    self._disc_state.update({
+                        "running": False,
+                        "progress": summary,
+                        "lastAt": int(time.time() * 1000),
+                        "error": "",
+                        "total": int(res["total"]),
+                        "source": str(res.get("source") or ""),
+                    })
+            except Exception as ex:
+                err_txt = str(ex)[:200]
+                self.controller.log(f"[CAM][ERR] ค้นหากล้อง NVR6 ไม่สำเร็จ: {err_txt}")
+                with self._disc_lock:
+                    self._disc_state.update({
+                        "running": False,
+                        "progress": "",
+                        "error": err_txt,
+                    })
+
+        threading.Thread(target=_run, daemon=True).start()
+        return True, "เริ่มค้นหากล้องทั้งหมดใน NVR6 และแบ่งมุมอัตโนมัติแล้ว"
+
     def get_camera_node_status(self):
         cfg = self.config_mgr.get_config()
         tun = self.tunnel.get_status()
@@ -971,6 +1040,8 @@ class AppContext:
             "remoteMonitor": self.get_remote_monitor_status(),
             "latestUpdate": self._update_cache,
             "dataDir": self.data_dir,
+            "cameras": self.get_cameras(),
+            "cameraDiscovery": self.get_discovery_status(),
         }
 
     def shutdown(self, keep_tunnel=False):
@@ -1150,6 +1221,21 @@ def _make_handler(ctx):
                     self._send_bytes(200, f.read(), ctype)
                 return
 
+            if path == "/api/cameras/discover":
+                self._maybe_note_remote()
+                max_ch = 64
+                try:
+                    if body.get("maxChannels"):
+                        max_ch = max(1, min(64, int(body.get("maxChannels"))))
+                except Exception:
+                    max_ch = 64
+                ok, msg = ctx.start_camera_discovery(max_channels=max_ch)
+                if not ok:
+                    self._send_json(400, {"error": msg, "discovery": ctx.get_discovery_status()})
+                    return
+                self._send_json(200, {"ok": True, "message": msg, "discovery": ctx.get_discovery_status()})
+                return
+
             if path == "/api/settings":
                 qs = parse_qs(parsed.query)
                 force_env = qs.get("check_env", ["0"])[0] == "1"
@@ -1164,6 +1250,15 @@ def _make_handler(ctx):
                     "envStatus": ctx.controller.get_env_status(force=force_env),
                     "recentLogs": ctx.controller.get_recent_logs(40),
                     "tunnel": ctx.tunnel.get_status(),
+                })
+                return
+
+            if path == "/api/cameras":
+                self._maybe_note_remote()
+                self._send_json(200, {
+                    "ok": True,
+                    "cameras": ctx.get_cameras(),
+                    "discovery": ctx.get_discovery_status(),
                 })
                 return
 
@@ -1234,6 +1329,21 @@ def _make_handler(ctx):
                 return
 
             if not self._require_auth():
+                return
+
+            if path == "/api/cameras/discover":
+                self._maybe_note_remote()
+                max_ch = 64
+                try:
+                    if body.get("maxChannels"):
+                        max_ch = max(1, min(64, int(body.get("maxChannels"))))
+                except Exception:
+                    max_ch = 64
+                ok, msg = ctx.start_camera_discovery(max_channels=max_ch)
+                if not ok:
+                    self._send_json(400, {"error": msg, "discovery": ctx.get_discovery_status()})
+                    return
+                self._send_json(200, {"ok": True, "message": msg, "discovery": ctx.get_discovery_status()})
                 return
 
             if path == "/api/settings":
@@ -1312,6 +1422,15 @@ def _make_handler(ctx):
                     "ok": True,
                     "settings": updated,
                     "pinRequired": ctx.config_mgr.is_pin_enabled(),
+                })
+                return
+
+            if path == "/api/cameras":
+                self._maybe_note_remote()
+                self._send_json(200, {
+                    "ok": True,
+                    "cameras": ctx.get_cameras(),
+                    "discovery": ctx.get_discovery_status(),
                 })
                 return
 

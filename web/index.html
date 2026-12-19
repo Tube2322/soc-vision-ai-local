@@ -279,7 +279,7 @@
       function applyStationIdentity(authInfo) {
         var mode = detectRemoteConsole();
         var hostLabel = (authInfo && authInfo.host) ? authInfo.host : 'เครื่องกล้อง';
-        var ver = (authInfo && authInfo.version) ? authInfo.version : '1.6.3-local';
+        var ver = (authInfo && authInfo.version) ? authInfo.version : '1.7.0-local';
         document.body.classList.toggle('is-remote-console', mode.isRemote);
         setFavicon(mode.isRemote);
         if (mode.isRemote) {

@@ -156,10 +156,33 @@
     return a || b || '—';
   }
 
+  function syncCamerasFromServer(list) {
+    if (!Array.isArray(list) || !list.length) return false;
+    var next = [];
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      if (!c || !c.id) continue;
+      next.push({
+        id: String(c.id),
+        ch: Number(c.ch) || (i + 1),
+        role: String(c.role || 'hybrid'),
+        zone: String(c.zone || ('NVR6 ช่อง D' + (c.ch || (i + 1)))),
+        label: String(c.label || 'ผสม ป้าย + จอด'),
+        roleSource: String(c.roleSource || ''),
+        angleNote: String(c.angleNote || ''),
+        enabled: c.enabled !== false
+      });
+    }
+    if (!next.length) return false;
+    CAMERAS = next;
+    return true;
+  }
+
   function resolveRemoteCameras(preset, singleCam) {
-    if (preset === 'one') return [String(singleCam || 'FD-OD-2-7').trim().toUpperCase()];
+    if (preset === 'one') return [String(singleCam || (CAMERAS[0] && CAMERAS[0].id) || 'FD-OD-2-7').trim().toUpperCase()];
     if (preset === 'hybrid') return CAMERAS.filter(function (c) { return c.role === 'hybrid'; }).map(function (c) { return c.id; });
     if (preset === 'plate') return CAMERAS.filter(function (c) { return c.role === 'plate'; }).map(function (c) { return c.id; });
+    if (preset === 'person') return CAMERAS.filter(function (c) { return c.role === 'person'; }).map(function (c) { return c.id; });
     return [];
   }
 
@@ -1262,7 +1285,13 @@
           runtimeControl = data.control;
           if (runtimeControl.speedMode) remoteSpeedMode = runtimeControl.speedMode;
         }
-        if (data.cameraNode && typeof data.cameraNode === 'object') cameraNode = data.cameraNode;
+        if (data.cameraNode && typeof data.cameraNode === 'object') {
+          cameraNode = data.cameraNode;
+          if (Array.isArray(data.cameraNode.cameras) && data.cameraNode.cameras.length) {
+            syncCamerasFromServer(data.cameraNode.cameras);
+            if (!CAMERAS.some(function (c) { return c.id === remoteCam; })) remoteCam = CAMERAS[0].id;
+          }
+        }
         if (data.syncMeta && typeof data.syncMeta === 'object') lastSyncMeta = data.syncMeta;
         connFailCount = 0;
         connState = 'online';
@@ -1301,7 +1330,13 @@
         if (Array.isArray(data.timeline)) timelineFrames = data.timeline;
         if (Array.isArray(data.aiDecisions)) aiDecisions = data.aiDecisions;
         if (data.control && typeof data.control === 'object') runtimeControl = data.control;
-        if (data.cameraNode && typeof data.cameraNode === 'object') cameraNode = data.cameraNode;
+        if (data.cameraNode && typeof data.cameraNode === 'object') {
+          cameraNode = data.cameraNode;
+          if (Array.isArray(data.cameraNode.cameras) && data.cameraNode.cameras.length) {
+            syncCamerasFromServer(data.cameraNode.cameras);
+            if (!CAMERAS.some(function (c) { return c.id === remoteCam; })) remoteCam = CAMERAS[0].id;
+          }
+        }
         var incomingMeta = (data.syncMeta && typeof data.syncMeta === 'object') ? data.syncMeta : null;
         var eventsChanged = !!(incomingMeta && lastSyncMeta && (
           incomingMeta.totalEvents !== lastSyncMeta.totalEvents ||
@@ -1560,7 +1595,8 @@
       var camByRole = {
         plate: CAMERAS.filter(function (c) { return c.role === 'plate'; }),
         hybrid: CAMERAS.filter(function (c) { return c.role === 'hybrid'; }),
-        park: CAMERAS.filter(function (c) { return c.role === 'park'; })
+        park: CAMERAS.filter(function (c) { return c.role === 'park'; }),
+        person: CAMERAS.filter(function (c) { return c.role === 'person'; })
       };
 
       var html = '<div class="scai-wrap">';
@@ -1597,7 +1633,7 @@
         + '</div>'
         + '<div class="scai-tele">'
         + '<span><b>NVR6 (' + NVR_IP + ')</b></span>'
-        + '<span><b>18 กล้องเชื่อมต่อเนื่อง</b> (ป้าย 3 · ผสม 4 · ลานจอด 11)</span>'
+        + '<span><b>' + CAMERAS.length + ' กล้องเชื่อมต่อเนื่อง</b> (ป้าย ' + camByRole.plate.length + ' · ผสม ' + camByRole.hybrid.length + ' · ลานจอด ' + camByRole.park.length + (camByRole.person.length ? (' · บุคคล ' + camByRole.person.length) : '') + ')</span>'
         + '<span>รายชื่อเจ้าหน้าที่: <b>' + staffList.length + ' คัน</b></span>'
         + '</div></div>'
         + '<div class="scai-actions">'
@@ -2082,12 +2118,22 @@
       html += '<div><div class="scai-step-head"><span class="scai-step-num">' + (remoteMode === 'test' ? '2' : '3') + '</span><span>เลือกกล้องที่ให้ AI ดู</span></div>';
       if (remoteMode !== 'test') {
         html += '<div class="scai-remote-pills" style="margin-top:6px;">'
-          + '<button type="button" class="scai-remote-pill ' + (remotePreset === 'all' ? 'active' : '') + '" data-scai="remote-preset" data-preset="all">ครบ 18 กล้อง (ตามต่อเนื่อง)</button>'
-          + '<button type="button" class="scai-remote-pill ' + (remotePreset === 'hybrid' ? 'active' : '') + '" data-scai="remote-preset" data-preset="hybrid">4 กล้องผสม</button>'
-          + '<button type="button" class="scai-remote-pill ' + (remotePreset === 'plate' ? 'active' : '') + '" data-scai="remote-preset" data-preset="plate">3 กล้องป้าย</button>'
+          + '<button type="button" class="scai-remote-pill ' + (remotePreset === 'all' ? 'active' : '') + '" data-scai="remote-preset" data-preset="all">ครบทั้งหมด (' + CAMERAS.length + ' กล้อง · AI แบ่งมุมเอง)</button>'
+          + '<button type="button" class="scai-remote-pill ' + (remotePreset === 'hybrid' ? 'active' : '') + '" data-scai="remote-preset" data-preset="hybrid">ผสม ป้าย+จอด (' + camByRole.hybrid.length + ')</button>'
+          + '<button type="button" class="scai-remote-pill ' + (remotePreset === 'plate' ? 'active' : '') + '" data-scai="remote-preset" data-preset="plate">จับป้าย (' + camByRole.plate.length + ')</button>'
+          + (camByRole.person.length ? ('<button type="button" class="scai-remote-pill ' + (remotePreset === 'person' ? 'active' : '') + '" data-scai="remote-preset" data-preset="person">จับบุคคล (' + camByRole.person.length + ')</button>') : '')
           + '<button type="button" class="scai-remote-pill ' + (remotePreset === 'one' ? 'active' : '') + '" data-scai="remote-preset" data-preset="one">1 กล้อง</button>'
           + '</div>';
       }
+      var camDisc = (cameraNode && cameraNode.cameraDiscovery) || null;
+      html += '<div style="margin-top:6px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;">'
+        + '<button type="button" class="scai-btn" data-scai="discover-cameras" style="min-height:28px;font-size:11.5px;padding:0 10px;" ' + (demoMode || (camDisc && camDisc.running) ? 'disabled' : '') + '>'
+        + ((camDisc && camDisc.running) ? '⏳ กำลังสแกนกล้อง & แบ่งมุม…' : '🔄 สแกนกล้องทั้งหมดใน NVR6 + แบ่งมุมอัตโนมัติ')
+        + '</button>'
+        + ((camDisc && (camDisc.error || camDisc.progress))
+          ? ('<span style="font-size:11px;color:' + (camDisc.error ? 'var(--danger)' : 'var(--muted)') + ';">' + escapeHtml(camDisc.error || camDisc.progress) + '</span>')
+          : '')
+        + '</div>';
       if (remoteMode === 'test' || remotePreset === 'one') {
         html += '<select data-scai="remote-cam" class="scai-input" style="margin-top:6px;width:100%;min-height:33px;">'
           + CAMERAS.map(function (c) {
@@ -2182,7 +2228,7 @@
       var reidName = demoMode ? 'MobileNetV3 · 0 โทเค้น' : ((ag && ag.reidBackend === 'mobilenetv3') ? 'MobileNetV3 · 0 โทเค้น' : (ag && ag.reidBackend ? 'OpenCV Re-ID · 0 โทเค้น' : ''));
       if (liveJourneys.length > 0 || memCnt > 0) {
         html += '<div class="scai-relay-bar">'
-          + '<span style="font-weight:700;color:var(--accent);">🔗 ส่งต่อภาพข้ามกล้อง 18 ตัว:</span>'
+          + '<span style="font-weight:700;color:var(--accent);">🔗 ส่งต่อภาพข้ามกล้อง ' + CAMERAS.length + ' ตัว:</span>'
           + (memCnt > 0 ? ('<span class="scai-proof-pill info">🧠 ความจำรถสะสม ' + memCnt + ' คัน' + (reidName ? (' · ' + escapeHtml(reidName)) : '') + '</span>') : '')
           + liveJourneys.slice(0, 4).map(function (j) {
               var rTxt = (Array.isArray(j.route) && j.route.length) ? j.route.map(function (cid) {
@@ -2324,11 +2370,15 @@
         if (selectedEv.parkCam) selRouteSet[selectedEv.parkCam] = true;
         (Array.isArray(selectedEv.routePath) ? selectedEv.routePath : []).forEach(function (cid) { selRouteSet[cid] = true; });
       }
-      [
-        { key: 'plate',  title: '🎯 จุดจับป้ายทะเบียน (3 ตัว)',       list: camByRole.plate },
-        { key: 'hybrid', title: '⚡ ผสม ป้าย + จุดจอด (4 ตัว)',       list: camByRole.hybrid },
-        { key: 'park',   title: '🅿️ ลานจอด & คนลงจากรถ (11 ตัว)',    list: camByRole.park }
-      ].forEach(function (grp) {
+      var roleGroups = [
+        { key: 'plate',  title: '🎯 จุดจับป้ายทะเบียน (' + camByRole.plate.length + ' ตัว)',       list: camByRole.plate },
+        { key: 'hybrid', title: '⚡ ผสม ป้าย + จุดจอด (' + camByRole.hybrid.length + ' ตัว)',       list: camByRole.hybrid },
+        { key: 'park',   title: '🅿️ ลานจอด & คนลงจากรถ (' + camByRole.park.length + ' ตัว)',    list: camByRole.park }
+      ];
+      if (camByRole.person.length) {
+        roleGroups.push({ key: 'person', title: '🚶 มุมบุคคล / ทางเดิน (' + camByRole.person.length + ' ตัว)', list: camByRole.person });
+      }
+      roleGroups.forEach(function (grp) {
         html += '<div class="scai-cam-group">'
           + '<div class="scai-cam-gtitle">' + grp.title + '</div>'
           + '<div class="scai-cam-chips">';
@@ -2338,7 +2388,7 @@
           var isSelCam = !!selRouteSet[c.id];
           var isRelay = !!relayCamSet[c.id];
           var isScan = !!(scanCamStr && scanCamStr.indexOf(c.id) >= 0);
-          html += '<button type="button" class="scai-cam-chip ' + (isAct ? 'active' : '') + (isSelCam ? ' is-selected' : '') + (isRelay ? ' is-relay' : '') + (isScan ? ' is-scanning' : '') + '" data-scai="pick-cam" data-cam="' + escapeHtml(c.id) + '" title="ช่อง D' + c.ch + ' · ' + escapeHtml(c.zone) + ' · ' + escapeHtml(c.label) + (isRelay ? ' · กำลังส่งต่อรถข้ามกล้อง' : '') + '">'
+          html += '<button type="button" class="scai-cam-chip ' + (isAct ? 'active' : '') + (isSelCam ? ' is-selected' : '') + (isRelay ? ' is-relay' : '') + (isScan ? ' is-scanning' : '') + '" data-scai="pick-cam" data-cam="' + escapeHtml(c.id) + '" title="ช่อง D' + c.ch + ' · ' + escapeHtml(c.zone) + ' · ' + escapeHtml(c.label) + (c.angleNote ? (' · ' + escapeHtml(c.angleNote)) : '') + (isRelay ? ' · กำลังส่งต่อรถข้ามกล้อง' : '') + '">'
             + '<span style="opacity:0.7;">D' + c.ch + '</span><span>' + escapeHtml(c.id) + '</span>'
             + (cnt ? ('<span class="scai-cam-cnt">' + cnt + '</span>') : '')
             + '</button>';
@@ -2749,6 +2799,28 @@
       if (remTargetPlateIn) remTargetPlateIn.addEventListener('input', function () { remoteTargetPlate = remTargetPlateIn.value; });
       Array.prototype.forEach.call(container.querySelectorAll('[data-scai="remote-preset"]'), function (b) {
         b.addEventListener('click', function () { remotePreset = b.getAttribute('data-preset') || 'all'; render(); });
+      });
+      var discBtn = container.querySelector('[data-scai="discover-cameras"]');
+      if (discBtn) discBtn.addEventListener('click', function () {
+        if (demoMode) return;
+        discBtn.disabled = true;
+        var hdrs = { 'Content-Type': 'application/json', 'X-SOC-Client': isRemoteConsole ? 'remote' : 'local' };
+        var tok = getToken();
+        if (tok) hdrs.Authorization = 'Bearer ' + tok;
+        fetch('/api/cameras/discover', {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ maxChannels: 64 })
+        }).then(function (r) { return r.json(); }).then(function (res) {
+          if (res && res.discovery && cameraNode) cameraNode.cameraDiscovery = res.discovery;
+          if (res && !res.ok && res.error) onFlash(res.error);
+          else onFlash('เริ่มสแกนกล้องทั้งหมดใน NVR6 และแบ่งมุมอัตโนมัติแล้ว');
+          render();
+          setTimeout(function () { pollLiveStatus(); }, 1800);
+        }).catch(function () {
+          onFlash('สั่งสแกนกล้อง NVR6 ไม่สำเร็จ');
+          render();
+        });
       });
       var remCamSel = container.querySelector('[data-scai="remote-cam"]');
       if (remCamSel) remCamSel.addEventListener('change', function () { remoteCam = remCamSel.value; });

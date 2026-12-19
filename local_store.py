@@ -13,7 +13,7 @@ import time
 from datetime import date as dt_date, datetime, timedelta, timezone
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_CAM_RE = re.compile(r"^FD-OD-\d+-\d+$")
+_CAM_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,32}$")
 _ID_CLEAN_RE = re.compile(r"[^a-zA-Z0-9_-]")
 _FILE_RE = re.compile(r"^[a-zA-Z0-9._-]+\.(jpg|jpeg|png)$", re.IGNORECASE)
 _B64_IMG_RE = re.compile(r"^data:image/(jpeg|jpg|png);base64,(.+)$", re.IGNORECASE | re.DOTALL)
@@ -47,7 +47,7 @@ def clean_cameras(raw):
         c = str(item or "").strip().upper()
         if _CAM_RE.match(c) and c not in out:
             out.append(c)
-        if len(out) >= 18:
+        if len(out) >= 64:
             break
     return out
 

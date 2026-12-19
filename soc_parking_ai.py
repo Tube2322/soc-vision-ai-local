@@ -26,6 +26,7 @@ import requests
 import torch
 from ultralytics import YOLO
 
+from nvr_cameras import DEFAULT_CAMERAS, load_camera_registry
 from soc_vision_reid import (
     AdaptiveSpeedController,
     CaptureDedupMemory,
@@ -42,6 +43,7 @@ from soc_vision_reid import (
     extract_outfit_thai,
     format_vehicle_label,
     preflight_nvr_rtsp,
+    register_dynamic_cameras,
     sort_ocr_lines_thai,
 )
 
@@ -122,30 +124,8 @@ class MultiBackendOCR:
             return out
         return self._easy.readtext(bgr_crop)
 
-# Exact 18 NVR6 cameras (192.168.25.205) mapped from Live View
-CAMERAS = [
-    # Plate Capture (3)
-    {"id": "FD-OD-1-1", "ch": 1,  "role": "plate",  "zone": "ทางเข้า โซน 1"},
-    {"id": "FD-OD-2-1", "ch": 10, "role": "plate",  "zone": "ทางเข้า โซน 2"},
-    {"id": "FD-OD-2-2", "ch": 11, "role": "plate",  "zone": "ทางเข้า โซน 2"},
-    # Hybrid Plate + Parking (4)
-    {"id": "FD-OD-2-7", "ch": 16, "role": "hybrid", "zone": "ลานจอด โซน 2"},
-    {"id": "FD-OD-5-2", "ch": 27, "role": "hybrid", "zone": "ลานจอด โซน 5"},
-    {"id": "FD-OD-5-5", "ch": 30, "role": "hybrid", "zone": "ลานจอด โซน 5"},
-    {"id": "FD-OD-5-6", "ch": 31, "role": "hybrid", "zone": "ลานจอด โซน 5"},
-    # Parking & Person Exit (11)
-    {"id": "FD-OD-1-3", "ch": 3,  "role": "park",   "zone": "ลานจอด โซน 1"},
-    {"id": "FD-OD-1-4", "ch": 4,  "role": "park",   "zone": "ลานจอด โซน 1"},
-    {"id": "FD-OD-1-5", "ch": 5,  "role": "park",   "zone": "ลานจอด โซน 1"},
-    {"id": "FD-OD-1-6", "ch": 6,  "role": "park",   "zone": "ลานจอด โซน 1"},
-    {"id": "FD-OD-1-7", "ch": 7,  "role": "park",   "zone": "ลานจอด โซน 1"},
-    {"id": "FD-OD-1-8", "ch": 8,  "role": "park",   "zone": "ลานจอด โซน 1"},
-    {"id": "FD-OD-2-3", "ch": 12, "role": "park",   "zone": "ลานจอด โซน 2"},
-    {"id": "FD-OD-2-4", "ch": 13, "role": "park",   "zone": "ลานจอด โซน 2"},
-    {"id": "FD-OD-2-5", "ch": 14, "role": "park",   "zone": "ลานจอด โซน 2"},
-    {"id": "FD-OD-2-6", "ch": 15, "role": "park",   "zone": "ลานจอด โซน 2"},
-    {"id": "FD-OD-2-8", "ch": 17, "role": "park",   "zone": "ลานจอด โซน 2"},
-]
+# Default 18 NVR6 cameras (overridden dynamically at runtime by <data_dir>/cameras.json)
+CAMERAS = [dict(c) for c in DEFAULT_CAMERAS]
 
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
 
@@ -1215,10 +1195,20 @@ def main():
     ap.add_argument("--data-dir", default="data", help="โฟลเดอร์เก็บฐานข้อมูลและภาพหลักฐานในเครื่อง")
     args = ap.parse_args()
 
+    data_dir = os.path.abspath(args.data_dir)
+    os.makedirs(data_dir, exist_ok=True)
+    active_cams = [c for c in load_camera_registry(data_dir) if c.get("enabled", True)]
+    if not active_cams:
+        active_cams = [dict(c) for c in DEFAULT_CAMERAS]
+    register_dynamic_cameras(active_cams)
+
     wanted = [c.strip().upper() for c in str(args.cameras or "").split(",") if c.strip()]
-    selected_cams = [c for c in CAMERAS if c["id"] in wanted] if wanted else list(CAMERAS)
+    if wanted and wanted != ["ALL"]:
+        selected_cams = [c for c in active_cams if c["id"] in wanted]
+    else:
+        selected_cams = list(active_cams)
     if not selected_cams:
-        selected_cams = list(CAMERAS)
+        selected_cams = list(active_cams)
 
     start_dt = datetime.strptime(f"{args.date} {args.start}", "%Y-%m-%d %H:%M") if args.mode == "playback" else None
     end_dt = datetime.strptime(f"{args.date} {args.end}", "%Y-%m-%d %H:%M") if args.mode == "playback" else None
@@ -1227,8 +1217,6 @@ def main():
 
     cfg = load_config(args.config)
     cfg["_local_url"] = args.local_url.strip() or f"http://127.0.0.1:{int(cfg.get('port') or 8088)}/api/cctv-ai"
-    data_dir = os.path.abspath(args.data_dir)
-    os.makedirs(data_dir, exist_ok=True)
     use_gpu = torch.cuda.is_available()
     AGENT_STATE["device"] = "NVIDIA GPU" if use_gpu else "CPU"
     AGENT_STATE["mode"] = args.mode
@@ -1286,7 +1274,7 @@ def main():
         print(f"[WARN] Pre-flight: {preflight_hint} — กำลังให้ FFmpeg ลองเปิดสตรีมจริง...", flush=True)
 
     if args.mode == "test":
-        cam = selected_cams[0] if wanted else next((c for c in CAMERAS if c["ch"] == 16), CAMERAS[0])
+        cam = selected_cams[0] if (wanted and wanted != ["ALL"]) else next((c for c in active_cams if c["ch"] == 16), active_cams[0])
         cam_label = f"{cam['id']} (D{cam['ch']})"
         url = build_rtsp_url(cfg, cam["ch"], "live", 1)
         print(f"[TEST] กำลังทดสอบเชื่อมต่อกล้อง {cam_label} ที่ NVR {cfg.get('nvr_ip')}...", flush=True)
@@ -1344,6 +1332,8 @@ def main():
         if args.mission == "plate_person":
             stage1 = [c for c in selected_cams if c["role"] in ("plate", "hybrid")]
             stage2 = [c for c in selected_cams if c["role"] == "park"]
+            if not stage1 and not stage2:
+                stage1 = list(selected_cams)
             hunt_queue = VehicleHuntQueue()
             if stage1:
                 for s_idx, (sl_s, sl_e) in enumerate(slices, start=1):
@@ -1419,6 +1409,9 @@ def main():
                 plate_cams = [c for c in selected_cams if c["role"] in ("plate", "hybrid")]
                 if plate_cams:
                     scan_cams = plate_cams
+            elif args.mission == "person_only":
+                role_rank = {"person": 0, "park": 1, "hybrid": 2, "plate": 3}
+                scan_cams = sorted(selected_cams, key=lambda c: (role_rank.get(c.get("role", "hybrid"), 2), int(c.get("ch", 0))))
             for s_idx, (sl_s, sl_e) in enumerate(slices, start=1):
                 sl_s_dt = datetime.fromtimestamp(sl_s)
                 sl_e_dt = datetime.fromtimestamp(sl_e)

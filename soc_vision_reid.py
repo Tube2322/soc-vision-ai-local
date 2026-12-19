@@ -303,6 +303,39 @@ ZONE_PARK_CAMS = {
 }
 
 
+def register_dynamic_cameras(cameras):
+    """Expand CAMERA_ZONE_MAP, CAMERA_GRAPH, and ZONE_PARK_CAMS for all discovered NVR6 cameras."""
+    if not cameras:
+        return
+    all_zones = set(CAMERA_GRAPH.keys()) | {"Z_NVR"}
+    for c in cameras:
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id") or "").strip().upper()
+        if not cid:
+            continue
+        zone_txt = str(c.get("zone") or "")
+        role = str(c.get("role") or "hybrid").lower()
+        m_id = re.match(r"^FD-(?:OD|IN)-(\d+)-", cid)
+        m_z = re.search(r"โซน\s*(\d+)", zone_txt)
+        if m_id:
+            z = f"Z{m_id.group(1)}"
+        elif m_z:
+            z = f"Z{m_z.group(1)}"
+        else:
+            z = CAMERA_ZONE_MAP.get(cid, "Z_NVR")
+        CAMERA_ZONE_MAP[cid] = z
+        all_zones.add(z)
+        if role in ("park", "hybrid"):
+            plist = ZONE_PARK_CAMS.setdefault(z, [])
+            if cid not in plist:
+                plist.append(cid)
+    CAMERA_GRAPH["Z_NVR"] = set(all_zones)
+    for z in all_zones:
+        CAMERA_GRAPH.setdefault(z, {z}).add(z)
+        CAMERA_GRAPH[z].add("Z_NVR")
+
+
 def norm_plate(raw):
     return re.sub(r"[^0-9\u0E00-\u0E7FA-Za-z]", "", str(raw or "").upper())
 
