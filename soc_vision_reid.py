@@ -1428,7 +1428,7 @@ def merge_convoy_hunt_tasks(tasks):
 
 
 ENTRANCE_ROI_CONFIG = {
-    "FD-OD-5-8": {"min_by_norm": 0.38, "dir": "rtl", "apron_by_norm": 0.56},
+    "FD-OD-5-8": {"min_by_norm": 0.28, "dir": "rtl", "apron_by_norm": 0.56},
 }
 _THAI_PLATE_RE = re.compile(r"^\d?[ก-ฮ]{1,2}\d{1,4}$")
 

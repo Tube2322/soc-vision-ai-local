@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.0.1-local")
+        self.assertEqual(cn["version"], "2.0.2-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -1685,10 +1685,10 @@ class TestNvrCameraDiscoveryAndAngle(unittest.TestCase):
         self.assertEqual(len(wins), 2)
         self.assertGreater(wins[0][1] - wins[0][0], 40.0)
 
-        # 2. FD-OD-5-8 ROI excludes outside public road (by_n < 0.38) & departing cars (left-to-right)
+        # 2. FD-OD-5-8 ROI excludes outside public road (by_n < 0.28) & departing cars (left-to-right)
         roi = EntranceZoneFilter("FD-OD-5-8")
         kept, ign = roi.filter_tracks([
-            (1, [200, 100, 350, 220], 2),   # by_n = 220/720 = 0.305 -> public road (ignored)
+            (1, [200, 80, 350, 180], 2),    # by_n = 180/720 = 0.25 -> public road (ignored)
             (2, [800, 320, 960, 480], 2),   # by_n = 480/720 = 0.667 -> hospital ramp (kept, first pos)
             (3, [400, 320, 560, 480], 2),   # departing car start
         ], 1280, 720)

@@ -644,6 +644,7 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
     incoming_filter = IncomingVehicleFilter(enabled=bool(cfg.get("incoming_only", True)), cam_role=cam["role"])
     entrance_roi = EntranceZoneFilter(cam["id"])
     plate_voter = PlateVoteBuffer()
+    is_entrance_or_plate = (cam["role"] == "plate" or cam["id"] in PINNED_ENTRANCE_CAMS)
     last_wall = 0.0
     last_pause_hb = 0.0
     last_burst_rewind_ts = -1e9
@@ -737,7 +738,8 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                     )
 
         if mode == "playback":
-            skip_count = max(0, int(round(fps * speed_ctrl.step_sec())) - 1) if sent_first_preview else 0
+            eff_step_sec = min(speed_ctrl.step_sec(), 1.8) if is_entrance_or_plate else speed_ctrl.step_sec()
+            skip_count = max(0, int(round(fps * eff_step_sec)) - 1) if sent_first_preview else 0
             eof_hit = False
             for g_i in range(skip_count):
                 if g_i > 0 and g_i % 15 == 0:
@@ -1019,13 +1021,13 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
             elapsed = sim_ts - st["t0"]
 
             # 1) Plate capture + Cooperative Mesh Re-ID registration
-            need_sec = 0.5 if (mission == "plate_only" or cam["role"] == "plate") else 2.2
+            need_sec = 0.0 if (mission == "plate_only" or is_entrance_or_plate) else 1.2
             if not st["saved_car"] and elapsed >= need_sec:
                 should_ocr = (mission == "plate_only") or (cam["role"] in ("plate", "hybrid"))
                 bx1, by1, bx2, by2 = [int(v) for v in box]
                 car_crop = frame[max(0, by1):min(fh, by2), max(0, bx1):min(fw, bx2)]
                 sharpness = compute_crop_sharpness(car_crop) if should_ocr else 100.0
-                if should_ocr and sharpness < 28.0 and elapsed < 2.0 and mission != "plate_only":
+                if should_ocr and (not is_entrance_or_plate) and sharpness < 28.0 and elapsed < 2.0 and mission != "plate_only":
                     continue
                 plate, conf, brand_model = read_plate(reader, frame, box) if should_ocr else ("", 0, "")
                 if should_ocr and plate:
@@ -1096,54 +1098,65 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                     if not _norm_plate(st.get("plate") or plate):
                         audit_tracker.record_unreadable_plate(cam["id"], sim_ts, st.get("vehicle_key", ""))
 
-                if mission == "plate_only":
+                if mission == "plate_only" or is_entrance_or_plate:
                     matched_target = bool(t_plate_norm and st["plate"] and t_plate_norm in _norm_plate(st["plate"]))
-                    if t_plate_norm and not matched_target:
+                    if mission == "plate_only" and t_plate_norm and not matched_target:
                         continue
+                    dedup_scope = "plate_only" if mission == "plate_only" else "plate_entry"
                     if DEDUP_MEM is not None:
-                        is_dup, dup_rsn = DEDUP_MEM.is_duplicate("plate_only", date_str, cam["id"], sim_ts, plate=st["plate"], vehicle_key=st.get("vehicle_key", ""))
+                        is_dup, dup_rsn = DEDUP_MEM.is_duplicate(dedup_scope, date_str, cam["id"], sim_ts, plate=st["plate"], vehicle_key=st.get("vehicle_key", ""))
                         if is_dup:
                             with status_lock:
                                 AGENT_STATE["dedup_skipped"] += 1
                             print(f"[DEDUP] ข้ามถ่ายป้ายซ้ำ {cam['id']}: {dup_rsn}", flush=True)
-                            continue
+                            if mission == "plate_only" or cam["role"] != "hybrid":
+                                continue
                     if not save_images:
                         if INTEL_DB is not None:
                             INTEL_DB.add_report("plate_live", cam["id"], f"🚗 พบรถ {st['plate'] or 'ไม่ชัด'} ({st['v_type']} {st['v_color']}) ที่ {cam['id']} (รายงานข้อความ)")
                         if DEDUP_MEM is not None:
-                            DEDUP_MEM.mark_captured("plate_only", date_str, cam["id"], sim_ts, event_id=f"txt_{cam['id']}_{ts_tag}_{tid}", plate=st["plate"], vehicle_key=st.get("vehicle_key", ""))
+                            DEDUP_MEM.mark_captured(dedup_scope, date_str, cam["id"], sim_ts, event_id=f"txt_{cam['id']}_{ts_tag}_{tid}", plate=st["plate"], vehicle_key=st.get("vehicle_key", ""))
                         send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, f"รายงานข้อความ: พบรถ {st['plate'] or 'ไม่ชัด'} ที่ {cam_label}")
-                        continue
-                    ev = {
-                        "id": f"{cam['id']}_{ts_tag}_{tid}",
-                        "date": date_str,
-                        "capturedAt": int(sim_ts * 1000),
-                        "plate": st["plate"] or "รอตรวจสอบป้าย",
-                        "plateConf": st["conf"],
-                        "vehicleType": st["v_type"],
-                        "vehicleColor": st["v_color"],
-                        "entryCam": st["entry_cam"],
-                        "parkCam": cam["id"],
-                        "zone": cam["zone"],
-                        "routePath": st["route"],
-                        "matchScore": st["match_score"],
-                        "matchReason": st["match_reason"],
-                        "visitCount": st["visit_count"],
-                        "status": "alert" if matched_target else "pending",
-                        "note": f"{'🎯 ตรงทะเบียนเป้าหมาย · ' if matched_target else ''}จับป้ายทะเบียน ({'ย้อนหลัง' if mode == 'playback' else 'สด'}) · {cam['id']} (D{cam['ch']})",
-                        "carImg": st["car_b64"],
-                        "personImg": "",
-                        "source": "rtsp-" + mode,
-                    }
-                    save_csv(out_dir, [dt_obj.strftime("%H:%M:%S"), date_str, ev["plate"], st["conf"], st["entry_cam"], cam["id"], cam["zone"], st["car_path"], ""])
-                    pushed = push_to_web(cfg, ev)
-                    if DEDUP_MEM is not None:
-                        DEDUP_MEM.mark_captured("plate_only", date_str, cam["id"], sim_ts, event_id=ev["id"], plate=st["plate"], vehicle_key=st.get("vehicle_key", ""))
-                    with status_lock:
-                        AGENT_STATE["events_found"] += 1
-                    send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, f"จับป้าย {ev['plate']} ที่ {cam_label}")
-                    print(f"[{dt_obj.strftime('%H:%M:%S')}] ✓ {cam['id']} จับป้าย='{ev['plate']}' {'(ขึ้นเว็บแล้ว)' if pushed else '(เซฟในเครื่องแล้ว)'}", flush=True)
-                    continue
+                        if mission == "plate_only" or cam["role"] != "hybrid":
+                            continue
+                    else:
+                        if cam["id"] in PINNED_ENTRANCE_CAMS and mission != "plate_only":
+                            base_note = "🚗 รถเข้าโรงพยาบาล (กำลังติดตามจุดจอด)"
+                        elif mission != "plate_only":
+                            base_note = "📸 กล้องจับทะเบียนแคปได้ระหว่างติดตาม"
+                        else:
+                            base_note = f"จับป้ายทะเบียน ({'ย้อนหลัง' if mode == 'playback' else 'สด'})"
+                        ev = {
+                            "id": f"{cam['id']}_{ts_tag}_{tid}",
+                            "date": date_str,
+                            "capturedAt": int(sim_ts * 1000),
+                            "plate": st["plate"] or "รอตรวจสอบป้าย",
+                            "plateConf": st["conf"],
+                            "vehicleType": st["v_type"],
+                            "vehicleColor": st["v_color"],
+                            "entryCam": st["entry_cam"],
+                            "parkCam": cam["id"],
+                            "zone": cam["zone"],
+                            "routePath": st["route"],
+                            "matchScore": st["match_score"],
+                            "matchReason": st["match_reason"],
+                            "visitCount": st["visit_count"],
+                            "status": "alert" if matched_target else "pending",
+                            "note": f"{'🎯 ตรงทะเบียนเป้าหมาย · ' if matched_target else ''}{base_note} · {cam['id']} (D{cam['ch']})",
+                            "carImg": st["car_b64"],
+                            "personImg": "",
+                            "source": "rtsp-" + mode,
+                        }
+                        save_csv(out_dir, [dt_obj.strftime("%H:%M:%S"), date_str, ev["plate"], st["conf"], st["entry_cam"], cam["id"], cam["zone"], st["car_path"], ""])
+                        pushed = push_to_web(cfg, ev)
+                        if DEDUP_MEM is not None:
+                            DEDUP_MEM.mark_captured(dedup_scope, date_str, cam["id"], sim_ts, event_id=ev["id"], plate=st["plate"], vehicle_key=st.get("vehicle_key", ""))
+                        with status_lock:
+                            AGENT_STATE["events_found"] += 1
+                        send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, f"{base_note} · {ev['plate']} ({cam_label})")
+                        print(f"[{dt_obj.strftime('%H:%M:%S')}] ✓ {cam['id']} {base_note}='{ev['plate']}' {'(ขึ้นเว็บแล้ว)' if pushed else '(เซฟในเครื่องแล้ว)'}", flush=True)
+                        if mission == "plate_only" or cam["role"] != "hybrid":
+                            continue
 
             # 2) Strict Spawn-at-Door Person Exit + Driver Re-ID Verification (park & hybrid cams)
             if mission == "plate_person" and cam["role"] in ("park", "hybrid") and st["saved_car"] and not st["saved_person"] and elapsed <= 45:
