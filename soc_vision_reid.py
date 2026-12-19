@@ -743,6 +743,134 @@ class VehicleMemoryDB:
                 return "matched_owner", f"ตรงผู้ขับเดิม {pct}%", pct
             return "new_driver", f"ผู้ขับลักษณะต่างจากเดิม ({pct}%)", pct
 
+    def export_snapshot(self, limit=2000):
+        lim = max(1, min(10000, int(limit or 2000)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT vehicle_key, plate, vehicle_type, vehicle_color, car_emb, driver_emb,
+                       driver_outfit, visit_count, last_cam, last_zone, last_seen_ts, last_route
+                FROM known_vehicles
+                ORDER BY last_seen_ts DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+        vehicles = []
+        for r in rows:
+            vehicles.append({
+                "vehicle_key": r[0] or "",
+                "plate": r[1] or "",
+                "vehicle_type": r[2] or "",
+                "vehicle_color": r[3] or "",
+                "car_emb": r[4] or "[]",
+                "driver_emb": r[5] or "[]",
+                "driver_outfit": r[6] or "",
+                "visit_count": int(r[7] or 1),
+                "last_cam": r[8] or "",
+                "last_zone": r[9] or "",
+                "last_seen_ts": float(r[10] or 0.0),
+                "last_route": r[11] or "[]",
+            })
+        return {"vehicles": vehicles}
+
+    def import_snapshot(self, payload):
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict):
+            items = payload.get("vehicles") if isinstance(payload.get("vehicles"), list) else []
+        else:
+            return {"imported": 0, "merged": 0, "total": self.count_vehicles()}
+
+        def _non_empty_emb(val):
+            s = val if isinstance(val, str) else json.dumps(val if isinstance(val, list) else [])
+            s = (s or "[]").strip()
+            return s if s not in ("", "[]", "null") else ""
+
+        imported = 0
+        merged = 0
+        with self._lock:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                vkey = str(item.get("vehicle_key") or "").strip()[:80]
+                if not vkey:
+                    continue
+                in_plate = str(item.get("plate") or "").strip()[:40]
+                in_type = str(item.get("vehicle_type") or "").strip()[:40]
+                in_color = str(item.get("vehicle_color") or "").strip()[:40]
+                in_car_emb = _non_empty_emb(item.get("car_emb"))
+                in_drv_emb = _non_empty_emb(item.get("driver_emb"))
+                in_outfit = str(item.get("driver_outfit") or "").strip()[:120]
+                try:
+                    in_visits = max(1, int(item.get("visit_count") or 1))
+                except (TypeError, ValueError):
+                    in_visits = 1
+                in_cam = str(item.get("last_cam") or "").strip()[:32]
+                in_zone = str(item.get("last_zone") or "").strip()[:32]
+                try:
+                    in_ts = float(item.get("last_seen_ts") or 0.0)
+                except (TypeError, ValueError):
+                    in_ts = 0.0
+                raw_route = item.get("last_route")
+                in_route = raw_route if isinstance(raw_route, str) else json.dumps(raw_route if isinstance(raw_route, list) else [], ensure_ascii=False)
+                if not in_route:
+                    in_route = "[]"
+
+                row = self._conn.execute(
+                    """
+                    SELECT plate, vehicle_type, vehicle_color, car_emb, driver_emb,
+                           driver_outfit, visit_count, last_cam, last_zone, last_seen_ts, last_route
+                    FROM known_vehicles WHERE vehicle_key = ?
+                    """,
+                    (vkey,),
+                ).fetchone()
+                if not row:
+                    self._conn.execute(
+                        """
+                        INSERT INTO known_vehicles (
+                            vehicle_key, plate, vehicle_type, vehicle_color, car_emb, driver_emb,
+                            driver_outfit, visit_count, last_cam, last_zone, last_seen_ts, last_route
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            vkey, in_plate, in_type, in_color, in_car_emb or "[]", in_drv_emb or "[]",
+                            in_outfit, in_visits, in_cam, in_zone, in_ts, in_route,
+                        ),
+                    )
+                    imported += 1
+                else:
+                    (old_plate, old_type, old_color, old_car_emb, old_drv_emb,
+                     old_outfit, old_visits, old_cam, old_zone, old_ts, old_route) = row
+                    old_ts_f = float(old_ts or 0.0)
+                    newer = in_ts >= old_ts_f
+                    final_plate = in_plate if (newer and in_plate) else (old_plate or in_plate or "")
+                    final_type = in_type if (newer and in_type) else (old_type or in_type or "")
+                    final_color = in_color if (newer and in_color) else (old_color or in_color or "")
+                    final_car_emb = in_car_emb if (newer and in_car_emb) else (_non_empty_emb(old_car_emb) or in_car_emb or "[]")
+                    final_drv_emb = in_drv_emb if (newer and in_drv_emb) else (_non_empty_emb(old_drv_emb) or in_drv_emb or "[]")
+                    final_outfit = in_outfit if (newer and in_outfit) else (old_outfit or in_outfit or "")
+                    final_visits = max(int(old_visits or 1), in_visits)
+                    final_cam = in_cam if newer else (old_cam or in_cam or "")
+                    final_zone = in_zone if newer else (old_zone or in_zone or "")
+                    final_ts = max(old_ts_f, in_ts)
+                    final_route = in_route if newer else (old_route or in_route or "[]")
+                    self._conn.execute(
+                        """
+                        UPDATE known_vehicles
+                        SET plate=?, vehicle_type=?, vehicle_color=?, car_emb=?, driver_emb=?,
+                            driver_outfit=?, visit_count=?, last_cam=?, last_zone=?, last_seen_ts=?, last_route=?
+                        WHERE vehicle_key=?
+                        """,
+                        (
+                            final_plate, final_type, final_color, final_car_emb, final_drv_emb,
+                            final_outfit, final_visits, final_cam, final_zone, final_ts, final_route, vkey,
+                        ),
+                    )
+                    merged += 1
+            self._conn.commit()
+        return {"imported": imported, "merged": merged, "total": self.count_vehicles()}
+
 
 class CooperativeMesh:
     """Shared real-time 18-camera relay bus connecting entry, corridor, and parking cameras."""

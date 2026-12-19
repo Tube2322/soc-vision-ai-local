@@ -12,7 +12,7 @@ import socket
 import threading
 from urllib.parse import urlparse
 
-APP_VERSION = "1.8.0-local"
+APP_VERSION = "1.8.1-local"
 DEFAULT_UPDATE_MANIFEST_URL = "https://github.com/Tube2322/soc-vision-ai-local/releases/latest/download/manifest.json"
 
 DEFAULT_CONFIG = {
@@ -33,11 +33,15 @@ DEFAULT_CONFIG = {
     "tunnel_custom_url": "",
     "incoming_only": True,
     "auto_cleanup_enabled": False,
+    "brain_sync_source_url": "",
+    "brain_sync_interval_min": 10,
 }
 
 
 def _has_custom_backup_data(cfg):
     if str(cfg.get("nvr_pass") or "").strip() or str(cfg.get("tunnel_token") or "").strip():
+        return True
+    if str(cfg.get("brain_sync_source_url") or "").strip():
         return True
     u = str(cfg.get("update_manifest_url") or "").strip()
     return bool(u and u != DEFAULT_UPDATE_MANIFEST_URL)
@@ -142,6 +146,8 @@ _BACKUP_KEYS = (
     "tunnel_token",
     "tunnel_custom_url",
     "update_manifest_url",
+    "brain_sync_source_url",
+    "brain_sync_interval_min",
 )
 
 
@@ -305,6 +311,8 @@ class ConfigManager:
             merged["tunnel_enabled"] = bool(merged.get("tunnel_enabled"))
             merged["tunnel_token"] = str(merged.get("tunnel_token") or "").strip()[:2048]
             merged["tunnel_custom_url"] = str(merged.get("tunnel_custom_url") or "").strip()[:512]
+            merged["brain_sync_source_url"] = str(merged.get("brain_sync_source_url") or "").strip().rstrip("/")[:300]
+            merged["brain_sync_interval_min"] = _clamp_int(merged.get("brain_sync_interval_min"), 1, 1440, 10)
             restored = self._restore_from_backup_unlocked(merged)
             if not restored and not str(merged.get("nvr_pass") or "").strip():
                 restored = self._discover_legacy_config_unlocked(merged)
@@ -323,6 +331,8 @@ class ConfigManager:
                 self._cfg["tunnel_enabled"] = bool(self._cfg.get("tunnel_enabled"))
                 self._cfg["tunnel_token"] = str(self._cfg.get("tunnel_token") or "").strip()[:2048]
                 self._cfg["tunnel_custom_url"] = str(self._cfg.get("tunnel_custom_url") or "").strip()[:512]
+                self._cfg["brain_sync_source_url"] = str(self._cfg.get("brain_sync_source_url") or "").strip().rstrip("/")[:300]
+                self._cfg["brain_sync_interval_min"] = _clamp_int(self._cfg.get("brain_sync_interval_min"), 1, 1440, 10)
                 self._cfg["pin_hash"] = ""
                 try:
                     self._save_unlocked()
@@ -357,6 +367,8 @@ class ConfigManager:
                 "tunnelCustomUrl": c.get("tunnel_custom_url") or "",
                 "incomingOnly": bool(c.get("incoming_only", True)),
                 "autoCleanupEnabled": bool(c.get("auto_cleanup_enabled", False)),
+                "brainSyncSourceUrl": c.get("brain_sync_source_url") or "",
+                "brainSyncIntervalMin": _clamp_int(c.get("brain_sync_interval_min"), 1, 1440, 10),
             }
 
     def _is_pin_enabled_unlocked(self):
@@ -451,5 +463,17 @@ class ConfigManager:
                     if parsed.scheme not in ("https", "http") or not parsed.netloc:
                         raise ValueError("โดเมนถาวรต้องขึ้นต้นด้วย https:// หรือ http://")
                 c["tunnel_custom_url"] = curl
+            if "brainSyncSourceUrl" in patch or "brain_sync_source_url" in patch:
+                burl = str(patch.get("brainSyncSourceUrl", patch.get("brain_sync_source_url", "")) or "").strip().rstrip("/")[:300]
+                if burl:
+                    parsed = urlparse(burl)
+                    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+                        raise ValueError("ลิงก์เครื่องกล้องสำหรับดูดสมอง AI ต้องขึ้นต้นด้วย https:// หรือ http://")
+                c["brain_sync_source_url"] = burl
+            if "brainSyncIntervalMin" in patch or "brain_sync_interval_min" in patch:
+                c["brain_sync_interval_min"] = _clamp_int(
+                    patch.get("brainSyncIntervalMin", patch.get("brain_sync_interval_min")),
+                    1, 1440, c.get("brain_sync_interval_min", 10),
+                )
             self._save_unlocked()
             return self.get_public_settings()

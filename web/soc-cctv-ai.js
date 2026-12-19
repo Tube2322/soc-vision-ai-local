@@ -607,8 +607,22 @@
       tunnelToken: '',
       hasTunnelToken: false,
       clearTunnelToken: false,
-      tunnelCustomUrl: ''
+      tunnelCustomUrl: '',
+      brainSyncSourceUrl: '',
+      brainSyncIntervalMin: 10
     };
+    var brainVaultState = {
+      lastSyncAt: 0,
+      vehicles: 0,
+      transitions: 0,
+      baselines: 0,
+      reports: 0,
+      syncing: false,
+      autoRestored: false,
+      error: ''
+    };
+    var brainSyncTimer = null;
+    var brainInitTimer = null;
     try { staffText = localStorage.getItem(STAFF_STORAGE_KEY) || ''; } catch (_) {}
     var editingId = '';
     var editDraft = { plate: '', staffName: '', note: '' };
@@ -1057,7 +1071,9 @@
           hasTunnelToken: !!s.hasTunnelToken,
           clearTunnelToken: false,
           tunnelCustomUrl: s.tunnelCustomUrl || '',
-          incomingOnly: s.incomingOnly !== false
+          incomingOnly: s.incomingOnly !== false,
+          brainSyncSourceUrl: s.brainSyncSourceUrl || '',
+          brainSyncIntervalMin: Number(s.brainSyncIntervalMin) || 10
         };
         if (settingsDraft.nvrIp) NVR_IP = settingsDraft.nvrIp;
         scheduleTunnelPoll();
@@ -1067,6 +1083,142 @@
         settingsLoading = false;
         if (!destroyed) render();
       }
+    }
+
+    /* ---- Control PC IndexedDB Brain Vault (auto-sync every 10 min) ---- */
+    function openBrainVaultDb() {
+      return new Promise(function (resolve, reject) {
+        if (typeof indexedDB === 'undefined') { reject(new Error('เบราว์เซอร์ไม่รองรับ IndexedDB')); return; }
+        var req = indexedDB.open('soc_vision_brain_vault', 1);
+        req.onupgradeneeded = function (e) {
+          var db = e.target.result;
+          if (!db.objectStoreNames.contains('vault')) db.createObjectStore('vault');
+        };
+        req.onsuccess = function (e) { resolve(e.target.result); };
+        req.onerror = function (e) { reject(e.target.error || new Error('open vault failed')); };
+      });
+    }
+    function brainVaultGet() {
+      return openBrainVaultDb().then(function (db) {
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction('vault', 'readonly');
+            var req = tx.objectStore('vault').get('latest');
+            req.onsuccess = function () { db.close(); resolve(req.result || null); };
+            req.onerror = function () { db.close(); resolve(null); };
+          } catch (_) { db.close(); resolve(null); }
+        });
+      }).catch(function () { return null; });
+    }
+    function brainVaultPut(snapshot) {
+      return openBrainVaultDb().then(function (db) {
+        return new Promise(function (resolve, reject) {
+          try {
+            var tx = db.transaction('vault', 'readwrite');
+            tx.objectStore('vault').put(snapshot, 'latest');
+            tx.oncomplete = function () { db.close(); resolve(true); };
+            tx.onerror = function (e) { db.close(); reject(e.target.error || new Error('save vault failed')); };
+          } catch (err) { db.close(); reject(err); }
+        });
+      });
+    }
+    function _brainCounts(snap) {
+      var st = (snap && snap.stats) || {};
+      return {
+        vehicles: Number(st.vehicles) || (Array.isArray(snap && snap.vehicles) ? snap.vehicles.length : 0),
+        transitions: Number(st.transitions) || ((snap && snap.intelligence && Array.isArray(snap.intelligence.transitions)) ? snap.intelligence.transitions.length : 0),
+        baselines: Number(st.baselines) || ((snap && snap.intelligence && Array.isArray(snap.intelligence.baselines)) ? snap.intelligence.baselines.length : 0),
+        reports: Number(st.reports) || ((snap && snap.intelligence && Array.isArray(snap.intelligence.reports)) ? snap.intelligence.reports.length : 0)
+      };
+    }
+    async function syncBrainToControlVault(manual) {
+      if (demoMode || brainVaultState.syncing) return;
+      brainVaultState.syncing = true;
+      brainVaultState.error = '';
+      if (manual) render();
+      try {
+        var hdrs = { 'X-SOC-Client': isRemoteConsole ? 'remote' : 'local' };
+        var tok = getToken();
+        if (tok) hdrs['X-SOC-Token'] = tok;
+        var resp = await fetch('/api/brain/export', { headers: hdrs, cache: 'no-store' });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        var snap = await resp.json();
+        var cur = _brainCounts(snap);
+        var saved = await brainVaultGet();
+        var sav = _brainCounts(saved);
+        var camEmpty = (cur.vehicles === 0 && cur.transitions === 0 && cur.baselines === 0);
+        var vaultHasData = (sav.vehicles > 0 || sav.transitions > 0 || sav.baselines > 0);
+        if (camEmpty && vaultHasData && saved) {
+          var rh = Object.assign({ 'Content-Type': 'application/json' }, hdrs);
+          var rr = await fetch('/api/brain/import', { method: 'POST', headers: rh, body: JSON.stringify(saved) });
+          if (rr.ok) {
+            brainVaultState.autoRestored = true;
+            brainVaultState.vehicles = sav.vehicles;
+            brainVaultState.transitions = sav.transitions;
+            brainVaultState.baselines = sav.baselines;
+            brainVaultState.reports = sav.reports;
+            brainVaultState.lastSyncAt = Date.now();
+            onFlash('✓ เครื่องกล้องว่าง → กู้คืนสมอง AI จากเครื่องคอนโทรลอัตโนมัติ (รถ ' + sav.vehicles + ' · ผัง ' + sav.transitions + ')');
+            return;
+          }
+        }
+        await brainVaultPut(snap);
+        brainVaultState.autoRestored = false;
+        brainVaultState.vehicles = cur.vehicles;
+        brainVaultState.transitions = cur.transitions;
+        brainVaultState.baselines = cur.baselines;
+        brainVaultState.reports = cur.reports;
+        brainVaultState.lastSyncAt = Date.now();
+        if (manual) onFlash('✓ ซิงก์สมอง AI เก็บไว้ที่เครื่องคอนโทรลแล้ว (รถ ' + cur.vehicles + ' · ผัง ' + cur.transitions + ' · Baseline ' + cur.baselines + ')');
+      } catch (err) {
+        brainVaultState.error = (err && err.message) ? err.message : 'sync error';
+        if (manual) onFlash('ซิงก์สมอง AI ไม่สำเร็จ: ' + brainVaultState.error);
+      } finally {
+        brainVaultState.syncing = false;
+        if (manual && !destroyed) render();
+      }
+    }
+    async function restoreBrainToCamera() {
+      if (demoMode || brainVaultState.syncing) return;
+      var saved = await brainVaultGet();
+      if (!saved) { onFlash('ยังไม่มีข้อมูลสมอง AI ในเครื่องคอนโทรล — กดซิงก์ก่อน'); return; }
+      brainVaultState.syncing = true;
+      render();
+      try {
+        var hdrs = { 'Content-Type': 'application/json', 'X-SOC-Client': isRemoteConsole ? 'remote' : 'local' };
+        var tok = getToken();
+        if (tok) hdrs['X-SOC-Token'] = tok;
+        var resp = await fetch('/api/brain/import', { method: 'POST', headers: hdrs, body: JSON.stringify(saved) });
+        var data = await resp.json();
+        if (!resp.ok || !data.ok) throw new Error((data && data.error) || ('HTTP ' + resp.status));
+        var vTot = (data.vehicles && data.vehicles.total) || 0;
+        onFlash('✓ ส่งสมอง AI กลับไปรวมที่เครื่องกล้องแล้ว (รถ ' + vTot + ' คัน)');
+      } catch (err) {
+        onFlash('ส่งสมอง AI กลับเครื่องกล้องไม่สำเร็จ: ' + (err && err.message ? err.message : 'error'));
+      } finally {
+        brainVaultState.syncing = false;
+        if (!destroyed) render();
+      }
+    }
+    async function downloadBrainJson() {
+      var saved = await brainVaultGet();
+      if (!saved && !demoMode) {
+        await syncBrainToControlVault(false);
+        saved = await brainVaultGet();
+      }
+      if (!saved) { onFlash('ยังไม่มีข้อมูลสมอง AI สำหรับสำรองไฟล์'); return; }
+      var d = new Date();
+      var stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0') + '-' + String(d.getHours()).padStart(2, '0') + String(d.getMinutes()).padStart(2, '0');
+      var blob = new Blob([JSON.stringify(saved, null, 2)], { type: 'application/json' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'soc-vision-brain-' + stamp + '.json';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+      onFlash('✓ ดาวน์โหลดไฟล์สำรองสมอง AI แล้ว');
     }
 
     async function saveSettingsToServer() {
@@ -1083,7 +1235,9 @@
           previewIntervalSec: Number(settingsDraft.previewIntervalSec) || 1.0,
           updateManifestUrl: String(settingsDraft.updateManifestUrl || '').trim(),
           tunnelCustomUrl: String(settingsDraft.tunnelCustomUrl || '').trim(),
-          incomingOnly: settingsDraft.incomingOnly !== false
+          incomingOnly: settingsDraft.incomingOnly !== false,
+          brainSyncSourceUrl: String(settingsDraft.brainSyncSourceUrl || '').trim(),
+          brainSyncIntervalMin: Number(settingsDraft.brainSyncIntervalMin) || 10
         };
         if (settingsDraft.nvrPass) payload.nvrPass = settingsDraft.nvrPass;
         if (settingsDraft.clearPin) payload.clearPin = true;
@@ -1102,6 +1256,8 @@
           settingsDraft.clearTunnelToken = false;
           settingsDraft.hasTunnelToken = !!res.settings.hasTunnelToken;
           settingsDraft.tunnelCustomUrl = res.settings.tunnelCustomUrl || '';
+          settingsDraft.brainSyncSourceUrl = res.settings.brainSyncSourceUrl || '';
+          settingsDraft.brainSyncIntervalMin = Number(res.settings.brainSyncIntervalMin) || 10;
           if (res.settings.nvrIp) NVR_IP = res.settings.nvrIp;
           onPinChanged(!!res.pinRequired);
         }
@@ -1913,6 +2069,14 @@
           + '</div>'
           + (updateStatusMsg ? '<div style="font-size:12px;color:var(--text);background:var(--panel-2);padding:6px 10px;border-radius:7px;">' + escapeHtml(updateStatusMsg) + '</div>' : '')
           + '</div>'
+          + '<div style="display:flex;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);">'
+          + '<b style="font-size:12.5px;color:var(--text);">💾 โหมดดูดสมอง AI อัตโนมัติลงดิสก์ (ใช้เฉพาะเมื่อรันโปรแกรมบนเครื่องคอนโทรล 24 ชม.)</b>'
+          + '<div style="font-size:11.5px;color:var(--muted);">ถ้าเปิดหน้าเว็บทิ้งไว้ ระบบจะเก็บลง IndexedDB ของเบราว์เซอร์อัตโนมัติทุก 10 นาทีอยู่แล้ว ช่องนี้ไว้ใช้เมื่อต้องการให้ไฟล์ SQLite ดูดเก็บลงดิสก์แม้ปิดหน้าเว็บ</div>'
+          + '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">'
+          + '<input type="url" class="scai-input" data-scai="cfg-brain-source-url" style="flex:1;min-width:240px;" value="' + escapeHtml(settingsDraft.brainSyncSourceUrl || '') + '" placeholder="เช่น http://192.168.25.252:8088 หรือลิงก์เครื่องกล้องถาวร">'
+          + '<label style="font-size:11.5px;color:var(--muted);display:inline-flex;align-items:center;gap:5px;">ทุก <input type="number" min="1" max="1440" class="scai-input" data-scai="cfg-brain-interval-min" style="width:64px;" value="' + escapeHtml(settingsDraft.brainSyncIntervalMin || 10) + '"> นาที</label>'
+          + '</div>'
+          + '</div>'
           + '</section>';
       }
 
@@ -2253,7 +2417,7 @@
       var intelReps = (intelObj && Array.isArray(intelObj.reports)) ? intelObj.reports : [];
       var intelTopo = (intelObj && Array.isArray(intelObj.topology)) ? intelObj.topology : [];
       var intelSum = (intelObj && intelObj.summary) || { reportsCount: 0, learnedLinks: 0, baselineCells: 0 };
-      if (pJourneys.length > 0 || intelReps.length > 0 || intelTopo.length > 0 || stStats || remoteMode === 'study' || remoteMode === 'live') {
+      if (pJourneys.length > 0 || intelReps.length > 0 || intelTopo.length > 0 || stStats || remoteMode === 'study' || remoteMode === 'live' || brainVaultState.lastSyncAt > 0 || isRemoteConsole) {
         html += '<section class="scai-panel" style="padding:12px 14px;">'
           + '<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">'
           + '<div style="display:flex;align-items:center;gap:7px;"><b style="font-size:13.5px;color:var(--text);">🧠 รายงานข้อความอัตโนมัติ · Person Re-ID &amp; ผังเชื่อมกล้อง</b>'
@@ -2263,6 +2427,18 @@
           + '<span>🗺️ เส้นทางกล้องที่เรียนรู้: <b>' + (intelSum.learnedLinks || intelTopo.length || 0) + '</b></span>'
           + '<span>📊 Baseline โซน/ชั่วโมง: <b>' + (intelSum.baselineCells || 0) + '</b></span>'
           + '<span>📝 รายงานสะสม: <b>' + (intelSum.reportsCount || intelReps.length || 0) + '</b></span>'
+          + '</div></div>'
+          + '<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;margin-bottom:8px;border:1px solid var(--line);border-radius:8px;background:#f8fafc;font-size:11.5px;">'
+          + '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">'
+          + '<b style="color:var(--text);">💾 คลังสมอง AI บนเครื่องคอนโทรล</b>'
+          + '<span style="color:var(--muted);">ซิงก์อัตโนมัติทุก 10 นาที' + (brainVaultState.lastSyncAt ? (' · ล่าสุด ' + escapeHtml(formatTime(brainVaultState.lastSyncAt))) : '') + (brainVaultState.autoRestored ? ' · กู้คืนอัตโนมัติแล้ว' : '') + '</span>'
+          + '<span style="color:var(--text);font-family:\'IBM Plex Mono\',monospace;font-size:10.5px;">รถ ' + brainVaultState.vehicles + ' · ผัง ' + brainVaultState.transitions + ' · Baseline ' + brainVaultState.baselines + '</span>'
+          + (brainVaultState.error ? ('<span style="color:var(--danger);">(' + escapeHtml(brainVaultState.error) + ')</span>') : '')
+          + '</div>'
+          + '<div style="display:flex;flex-wrap:wrap;gap:5px;">'
+          + '<button type="button" class="scai-btn" data-scai="brain-sync-now" style="min-height:26px;padding:0 9px;font-size:11px;" ' + (brainVaultState.syncing ? 'disabled' : '') + '>' + (brainVaultState.syncing ? '⏳ กำลังซิงก์...' : '🔄 ซิงก์ตอนนี้') + '</button>'
+          + '<button type="button" class="scai-btn soft" data-scai="brain-restore" style="min-height:26px;padding:0 9px;font-size:11px;" ' + (brainVaultState.syncing ? 'disabled' : '') + '>📤 ส่งกลับเครื่องกล้อง</button>'
+          + '<button type="button" class="scai-btn" data-scai="brain-download" style="min-height:26px;padding:0 9px;font-size:11px;">💾 ไฟล์ .json</button>'
           + '</div></div>';
         if (pJourneys.length > 0) {
           html += '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">'
@@ -2683,6 +2859,16 @@
       if (cfgTunUrl) cfgTunUrl.addEventListener('input', function () { settingsDraft.tunnelCustomUrl = cfgTunUrl.value; });
       var cfgClearTunTok = container.querySelector('[data-scai="cfg-clear-tunnel-token"]');
       if (cfgClearTunTok) cfgClearTunTok.addEventListener('change', function () { settingsDraft.clearTunnelToken = !!cfgClearTunTok.checked; });
+      var cfgBrainSrc = container.querySelector('[data-scai="cfg-brain-source-url"]');
+      if (cfgBrainSrc) cfgBrainSrc.addEventListener('input', function () { settingsDraft.brainSyncSourceUrl = cfgBrainSrc.value; });
+      var cfgBrainInt = container.querySelector('[data-scai="cfg-brain-interval-min"]');
+      if (cfgBrainInt) cfgBrainInt.addEventListener('input', function () { settingsDraft.brainSyncIntervalMin = Number(cfgBrainInt.value) || 10; });
+      var brainSyncBtn = container.querySelector('[data-scai="brain-sync-now"]');
+      if (brainSyncBtn) brainSyncBtn.addEventListener('click', function () { syncBrainToControlVault(true); });
+      var brainRestoreBtn = container.querySelector('[data-scai="brain-restore"]');
+      if (brainRestoreBtn) brainRestoreBtn.addEventListener('click', function () { restoreBrainToCamera(); });
+      var brainDlBtn = container.querySelector('[data-scai="brain-download"]');
+      if (brainDlBtn) brainDlBtn.addEventListener('click', function () { downloadBrainJson(); });
 
       var exportBtn = container.querySelector('[data-scai="export-excel"]');
       if (exportBtn) exportBtn.addEventListener('click', function () { exportExcel(visible, 'xlsx'); });
@@ -3051,6 +3237,14 @@
       }
     }, 1000);
 
+    if (!demoMode) {
+      brainInitTimer = setTimeout(function () { if (!destroyed) syncBrainToControlVault(false); }, 15000);
+      brainSyncTimer = setInterval(function () {
+        if (destroyed || demoMode) return;
+        syncBrainToControlVault(false);
+      }, 10 * 60 * 1000);
+    }
+
     return {
       refresh: function () { loadEvents(false); },
       destroy: function () {
@@ -3058,6 +3252,8 @@
         clearInterval(pollTimer);
         clearInterval(livePollTimer);
         clearTimeout(syncBannerTimer);
+        clearTimeout(brainInitTimer);
+        clearInterval(brainSyncTimer);
         if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener('online', onNetOnline);
         if (typeof document !== 'undefined' && document.removeEventListener) document.removeEventListener('visibilitychange', onVisChange);
         container.innerHTML = '';

@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "1.8.0-local")
+        self.assertEqual(cn["version"], "1.8.1-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -1622,6 +1622,127 @@ class TestIntelligenceAndPersonRelay(unittest.TestCase):
                 srv.shutdown()
                 ctx.shutdown()
                 srv.server_close()
+
+
+class TestBrainSyncAndVault(unittest.TestCase):
+    def test_vehicle_memory_export_import_merge(self):
+        from soc_vision_reid import VehicleMemoryDB
+
+        with tempfile.TemporaryDirectory() as td:
+            db1 = VehicleMemoryDB(os.path.join(td, "m1.db"))
+            db2 = VehicleMemoryDB(os.path.join(td, "m2.db"))
+            try:
+                db1.remember_vehicle("ฉจ 8794", "Toyota Fortuner", "ขาว", [0.1, 0.2, 0.3], "FD-OD-2-1", "Z2", ["FD-OD-2-1"], 1000.0)
+                db1.remember_vehicle("ฉจ 8794", "Toyota Fortuner", "ขาว", [0.1, 0.2, 0.3], "FD-OD-2-7", "Z2", ["FD-OD-2-1", "FD-OD-2-7"], 1700.0, matched_key="P_ฉจ8794")
+                db2.remember_vehicle("กข 4521", "Isuzu D-Max", "ดำ", [0.4, 0.5, 0.6], "FD-OD-1-1", "Z1", ["FD-OD-1-1"], 1100.0)
+                # Older partial entry for same key on db2 must preserve higher visit_count & newer route from db1
+                db2.remember_vehicle("", "", "", [], "FD-OD-1-1", "Z1", ["FD-OD-1-1"], 900.0, matched_key="P_ฉจ8794")
+
+                snap = db1.export_snapshot()
+                self.assertEqual(len(snap["vehicles"]), 1)
+                res = db2.import_snapshot(snap)
+                self.assertEqual(res["total"], 2)
+                self.assertEqual(res["merged"], 1)
+
+                merged = db2.export_snapshot()["vehicles"]
+                by_key = {v["vehicle_key"]: v for v in merged}
+                self.assertIn("P_ฉจ8794", by_key)
+                self.assertIn("P_กข4521", by_key)
+                self.assertEqual(by_key["P_ฉจ8794"]["plate"], "ฉจ 8794")
+                self.assertEqual(by_key["P_ฉจ8794"]["visit_count"], 2)
+                self.assertEqual(by_key["P_ฉจ8794"]["last_cam"], "FD-OD-2-7")
+                self.assertNotEqual(by_key["P_ฉจ8794"]["car_emb"], "[]")
+            finally:
+                db1.close()
+                db2.close()
+
+    def test_intelligence_export_import_merge(self):
+        from soc_intelligence import IntelligenceDB
+
+        with tempfile.TemporaryDirectory() as td:
+            d1 = IntelligenceDB(os.path.join(td, "i1"))
+            d2 = IntelligenceDB(os.path.join(td, "i2"))
+            try:
+                d1.record_transition("FD-OD-2-7", "FD-IN-LOBBY-1", 18.0)
+                d1.record_transition("FD-OD-2-7", "FD-IN-LOBBY-1", 22.0)
+                d1.update_baseline("FD-IN-LOBBY-1", 8, 1, 3)
+                d1.add_report("study", "FD-IN-LOBBY-1", "รายงานเดินเข้าโถง")
+
+                snap = d1.export_snapshot()
+                r1 = d2.import_snapshot(snap)
+                self.assertEqual(r1["transitions"], 1)
+                self.assertEqual(r1["baselines"], 1)
+                self.assertEqual(r1["reports"], 1)
+
+                # Re-importing same snapshot must deduplicate reports and keep counts stable
+                r2 = d2.import_snapshot(snap)
+                self.assertEqual(r2["reports"], 0)
+                self.assertEqual(len(d2.list_reports(10)), 1)
+                self.assertEqual(d2.get_topology()[0]["count"], 2)
+            finally:
+                d1.close()
+                d2.close()
+
+    def test_brain_http_export_import_and_pull_sync(self):
+        from soc_vision_reid import VehicleMemoryDB
+
+        with tempfile.TemporaryDirectory() as td_cam, tempfile.TemporaryDirectory() as td_ctrl:
+            srv_cam, ctx_cam = create_server(host="127.0.0.1", port=0, base_dir=td_cam, data_dir=td_cam)
+            srv_ctrl, ctx_ctrl = create_server(host="127.0.0.1", port=0, base_dir=td_ctrl, data_dir=td_ctrl)
+            t1 = threading.Thread(target=srv_cam.serve_forever, daemon=True)
+            t2 = threading.Thread(target=srv_ctrl.serve_forever, daemon=True)
+            t1.start()
+            t2.start()
+            try:
+                cam_url = f"http://127.0.0.1:{srv_cam.server_address[1]}"
+                ctrl_url = f"http://127.0.0.1:{srv_ctrl.server_address[1]}"
+
+                vdb = VehicleMemoryDB(os.path.join(td_cam, "soc_vision_memory.db"))
+                try:
+                    vdb.remember_vehicle("ขค 1234", "Honda CR-V", "เงิน", [0.2, 0.3], "FD-OD-2-2", "Z2", ["FD-OD-2-2"], 2000.0)
+                finally:
+                    vdb.close()
+                ctx_cam.intel_db.record_transition("FD-OD-2-2", "FD-OD-2-7", 15.0)
+                ctx_cam.intel_db.update_baseline("FD-OD-2-2", 9, 2, 1)
+                ctx_cam.intel_db.add_report("study", "FD-OD-2-2", "รายงานทดสอบซิงก์")
+
+                with urlreq.urlopen(f"{cam_url}/api/brain/export", timeout=5) as resp:
+                    exp = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(exp["ok"])
+                self.assertEqual(exp["stats"]["vehicles"], 1)
+                self.assertEqual(exp["stats"]["transitions"], 1)
+
+                # Control PC pulls from Camera PC automatically
+                ok, msg, res = ctx_ctrl.sync_brain_from_source(cam_url)
+                self.assertTrue(ok, msg)
+                self.assertEqual(res["vehicles"]["total"], 1)
+
+                # Verify Control PC /api/brain/export now holds the synced brain
+                with urlreq.urlopen(f"{ctrl_url}/api/brain/export", timeout=5) as resp:
+                    cexp = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(cexp["stats"]["vehicles"], 1)
+                self.assertEqual(cexp["stats"]["transitions"], 1)
+                self.assertEqual(cexp["stats"]["baselines"], 1)
+                self.assertEqual(cexp["stats"]["reports"], 1)
+
+                # Verify POST /api/brain/import works directly
+                req = urlreq.Request(
+                    f"{cam_url}/api/brain/import",
+                    data=json.dumps(cexp).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlreq.urlopen(req, timeout=5) as resp:
+                    imp = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(imp["ok"])
+                self.assertEqual(imp["vehicles"]["total"], 1)
+            finally:
+                srv_cam.shutdown()
+                srv_ctrl.shutdown()
+                ctx_cam.shutdown()
+                ctx_ctrl.shutdown()
+                srv_cam.server_close()
+                srv_ctrl.server_close()
 
 
 if __name__ == "__main__":

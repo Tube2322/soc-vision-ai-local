@@ -21,11 +21,13 @@ from datetime import datetime
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
+from urllib.request import Request as UrlRequest, urlopen as url_open
 
 from config_manager import APP_VERSION, ConfigManager, get_lan_ips
 from local_store import LocalStore, clean_cameras, clean_str, sanitize_date, sanitize_id
-from nvr_cameras import discover_and_classify_all_cameras, load_camera_registry
+from nvr_cameras import discover_and_classify_all_cameras, load_camera_registry, save_camera_registry
 from soc_intelligence import IntelligenceDB
+from soc_vision_reid import VehicleMemoryDB
 from tunnel_manager import TunnelManager
 from updater import (
     MAX_ZIP_BYTES,
@@ -887,10 +889,21 @@ class AppContext:
         )
         self._stop_evt = threading.Event()
         self._update_cache = None
+        self._brain_sync_lock = threading.Lock()
+        self._brain_sync_state = {
+            "sourceUrl": str(self.config_mgr.get_config().get("brain_sync_source_url") or ""),
+            "intervalMin": int(self.config_mgr.get_config().get("brain_sync_interval_min") or 10),
+            "lastSyncAt": 0,
+            "lastStatus": "",
+            "lastError": "",
+            "lastCounts": {},
+        }
         self._cleanup_thread = threading.Thread(target=self._retention_loop, daemon=True)
         self._cleanup_thread.start()
         self._upd_thread = threading.Thread(target=self._bg_check_update, daemon=True)
         self._upd_thread.start()
+        self._brain_sync_thread = threading.Thread(target=self._brain_sync_loop, daemon=True)
+        self._brain_sync_thread.start()
 
     def _bg_check_update(self):
         if self._stop_evt.wait(4.0):
@@ -1031,6 +1044,140 @@ class AppContext:
         except Exception:
             return {"reports": [], "topology": [], "summary": {"reportsCount": 0, "learnedLinks": 0, "baselineCells": 0}}
 
+    def get_brain_sync_status(self):
+        cfg = self.config_mgr.get_config()
+        with self._brain_sync_lock:
+            st = dict(self._brain_sync_state)
+            st["lastCounts"] = dict(st.get("lastCounts") or {})
+        st["sourceUrl"] = str(cfg.get("brain_sync_source_url") or "")
+        st["intervalMin"] = int(cfg.get("brain_sync_interval_min") or 10)
+        return st
+
+    def _memory_db_path(self):
+        return os.path.join(self.data_dir, "soc_vision_memory.db")
+
+    def export_brain_snapshot(self):
+        vdb = VehicleMemoryDB(self._memory_db_path())
+        try:
+            v_snap = vdb.export_snapshot(limit=2000)
+        finally:
+            vdb.close()
+        i_snap = self.intel_db.export_snapshot(report_limit=300)
+        cams = load_camera_registry(self.data_dir)
+        vehicles = v_snap.get("vehicles") or []
+        transitions = i_snap.get("transitions") or []
+        baselines = i_snap.get("baselines") or []
+        reports = i_snap.get("reports") or []
+        return {
+            "version": APP_VERSION,
+            "exportedAt": int(time.time() * 1000),
+            "sourceHost": HOST_NAME,
+            "stats": {
+                "vehicles": len(vehicles),
+                "transitions": len(transitions),
+                "baselines": len(baselines),
+                "reports": len(reports),
+                "cameras": len(cams),
+            },
+            "vehicles": vehicles,
+            "intelligence": i_snap,
+            "cameras": cams,
+        }
+
+    def import_brain_snapshot(self, payload):
+        if not isinstance(payload, dict):
+            raise ValueError("ข้อมูลสมอง AI ต้องเป็น JSON object")
+        v_payload = payload.get("vehicles")
+        if v_payload is None:
+            v_payload = []
+        vdb = VehicleMemoryDB(self._memory_db_path())
+        try:
+            v_res = vdb.import_snapshot(v_payload)
+        finally:
+            vdb.close()
+        i_payload = payload.get("intelligence")
+        i_res = self.intel_db.import_snapshot(i_payload if isinstance(i_payload, dict) else {})
+        cams_in = payload.get("cameras")
+        cur_cams = load_camera_registry(self.data_dir)
+        cams_count = len(cur_cams)
+        if isinstance(cams_in, list) and len(cams_in) > 0:
+            if payload.get("overwriteCameras") or len(cams_in) > len(cur_cams):
+                saved = save_camera_registry(self.data_dir, cams_in)
+                cams_count = len(saved)
+        return {
+            "ok": True,
+            "vehicles": v_res,
+            "intelligence": i_res,
+            "camerasCount": cams_count,
+        }
+
+    def sync_brain_from_source(self, source_url=None):
+        cfg = self.config_mgr.get_config()
+        url = str(source_url if source_url is not None else cfg.get("brain_sync_source_url") or "").strip().rstrip("/")
+        if not url:
+            return False, "ยังไม่ได้ตั้งค่าลิงก์เครื่องกล้อง (brainSyncSourceUrl)", {}
+        if not (url.startswith("http://") or url.startswith("https://")):
+            return False, "ลิงก์เครื่องกล้องต้องขึ้นต้นด้วย http:// หรือ https://", {}
+        target = url + "/api/brain/export"
+        try:
+            req = UrlRequest(
+                target,
+                headers={"X-SOC-Client": "brain-mirror", "Accept": "application/json"},
+            )
+            with url_open(req, timeout=20) as resp:
+                raw = resp.read(12 * 1024 * 1024)
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                raise ValueError("รูปแบบข้อมูลตอบกลับไม่ถูกต้อง")
+            res = self.import_brain_snapshot(data)
+            now_ms = int(time.time() * 1000)
+            v_tot = int((res.get("vehicles") or {}).get("total") or 0)
+            i_info = res.get("intelligence") or {}
+            counts = {
+                "vehicles": v_tot,
+                "transitions": int(i_info.get("transitions") or 0),
+                "baselines": int(i_info.get("baselines") or 0),
+                "reports": int(i_info.get("reports") or 0),
+                "cameras": int(res.get("camerasCount") or 0),
+            }
+            with self._brain_sync_lock:
+                self._brain_sync_state.update({
+                    "sourceUrl": url,
+                    "lastSyncAt": now_ms,
+                    "lastStatus": "ok",
+                    "lastError": "",
+                    "lastCounts": counts,
+                })
+            self.controller.log(
+                f"[BRAIN] ดูดสมอง AI จาก {url} สำเร็จ (รถ {v_tot}, ผัง +{counts['transitions']}, Baseline +{counts['baselines']})"
+            )
+            return True, "ซิงก์สมอง AI สำเร็จ", res
+        except Exception as ex:
+            err_txt = str(ex)[:200]
+            with self._brain_sync_lock:
+                self._brain_sync_state.update({
+                    "sourceUrl": url,
+                    "lastStatus": "error",
+                    "lastError": err_txt,
+                })
+            self.controller.log(f"[BRAIN][ERR] ดูดสมอง AI ไม่สำเร็จ: {err_txt}")
+            return False, err_txt, {}
+
+    def _brain_sync_loop(self):
+        if self._stop_evt.wait(15.0):
+            return
+        while not self._stop_evt.is_set():
+            cfg = self.config_mgr.get_config()
+            url = str(cfg.get("brain_sync_source_url") or "").strip().rstrip("/")
+            interval_min = max(1, min(1440, int(cfg.get("brain_sync_interval_min") or 10)))
+            if url:
+                self.sync_brain_from_source(url)
+                wait_sec = interval_min * 60
+            else:
+                wait_sec = 60
+            if self._stop_evt.wait(wait_sec):
+                break
+
     def get_camera_node_status(self):
         cfg = self.config_mgr.get_config()
         tun = self.tunnel.get_status()
@@ -1056,6 +1203,7 @@ class AppContext:
             "cameras": self.get_cameras(),
             "cameraDiscovery": self.get_discovery_status(),
             "intelligence": self.get_intelligence_snapshot(),
+            "brainSync": self.get_brain_sync_status(),
         }
 
     def shutdown(self, keep_tunnel=False):
@@ -1251,6 +1399,37 @@ def _make_handler(ctx):
                 self._send_json(200, {"ok": True, **res})
                 return
 
+            if path == "/api/brain/import":
+                self._maybe_note_remote()
+                try:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    clen = 0
+                if clen > 8 * 1024 * 1024:
+                    self._send_json(400, {"error": "ไฟล์สมอง AI มีขนาดใหญ่เกิน 8 MB"})
+                    return
+                try:
+                    res = ctx.import_brain_snapshot(body)
+                    ctx.controller.log(
+                        f"[BRAIN] นำเข้า/รวมสมอง AI สำเร็จ (รถ {(res.get('vehicles') or {}).get('total', 0)} คัน)"
+                    )
+                    self._send_json(200, res)
+                except ValueError as ex:
+                    self._send_json(400, {"error": str(ex)})
+                except Exception as ex:
+                    self._send_json(500, {"error": f"นำเข้าสมอง AI ไม่สำเร็จ: {ex}"})
+                return
+
+            if path == "/api/brain/sync-now":
+                self._maybe_note_remote()
+                src_url = body.get("sourceUrl") if isinstance(body, dict) else None
+                ok, msg, res = ctx.sync_brain_from_source(src_url)
+                if not ok:
+                    self._send_json(400, {"ok": False, "error": msg, "brainSync": ctx.get_brain_sync_status()})
+                    return
+                self._send_json(200, {"ok": True, "message": msg, "result": res, "brainSync": ctx.get_brain_sync_status()})
+                return
+
             if path == "/api/cameras/discover":
                 self._maybe_note_remote()
                 max_ch = 64
@@ -1287,6 +1466,15 @@ def _make_handler(ctx):
                 self._maybe_note_remote()
                 snap = ctx.get_intelligence_snapshot()
                 self._send_json(200, {"ok": True, **snap})
+                return
+
+            if path == "/api/brain/export":
+                self._maybe_note_remote()
+                try:
+                    snap = ctx.export_brain_snapshot()
+                    self._send_json(200, {"ok": True, **snap})
+                except Exception as ex:
+                    self._send_json(500, {"error": f"ส่งออกสมอง AI ไม่สำเร็จ: {ex}"})
                 return
 
             if path == "/api/cameras":
@@ -1380,6 +1568,37 @@ def _make_handler(ctx):
                     return
                 ctx.controller.log(f"[JOB] ลบภาพและเคสของวันที่ {d} แล้ว ({res['deletedEvents']} เคส, {res['deletedImages']} ไฟล์)")
                 self._send_json(200, {"ok": True, **res})
+                return
+
+            if path == "/api/brain/import":
+                self._maybe_note_remote()
+                try:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    clen = 0
+                if clen > 8 * 1024 * 1024:
+                    self._send_json(400, {"error": "ไฟล์สมอง AI มีขนาดใหญ่เกิน 8 MB"})
+                    return
+                try:
+                    res = ctx.import_brain_snapshot(body)
+                    ctx.controller.log(
+                        f"[BRAIN] นำเข้า/รวมสมอง AI สำเร็จ (รถ {(res.get('vehicles') or {}).get('total', 0)} คัน)"
+                    )
+                    self._send_json(200, res)
+                except ValueError as ex:
+                    self._send_json(400, {"error": str(ex)})
+                except Exception as ex:
+                    self._send_json(500, {"error": f"นำเข้าสมอง AI ไม่สำเร็จ: {ex}"})
+                return
+
+            if path == "/api/brain/sync-now":
+                self._maybe_note_remote()
+                src_url = body.get("sourceUrl") if isinstance(body, dict) else None
+                ok, msg, res = ctx.sync_brain_from_source(src_url)
+                if not ok:
+                    self._send_json(400, {"ok": False, "error": msg, "brainSync": ctx.get_brain_sync_status()})
+                    return
+                self._send_json(200, {"ok": True, "message": msg, "result": res, "brainSync": ctx.get_brain_sync_status()})
                 return
 
             if path == "/api/cameras/discover":
@@ -1480,6 +1699,15 @@ def _make_handler(ctx):
                 self._maybe_note_remote()
                 snap = ctx.get_intelligence_snapshot()
                 self._send_json(200, {"ok": True, **snap})
+                return
+
+            if path == "/api/brain/export":
+                self._maybe_note_remote()
+                try:
+                    snap = ctx.export_brain_snapshot()
+                    self._send_json(200, {"ok": True, **snap})
+                except Exception as ex:
+                    self._send_json(500, {"error": f"ส่งออกสมอง AI ไม่สำเร็จ: {ex}"})
                 return
 
             if path == "/api/cameras":

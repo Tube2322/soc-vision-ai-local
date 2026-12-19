@@ -13,5 +13,7 @@
   "update_manifest_url": "https://github.com/Tube2322/soc-vision-ai-local/releases/latest/download/manifest.json",
   "tunnel_enabled": false,
   "tunnel_token": "",
-  "tunnel_custom_url": ""
+  "tunnel_custom_url": "",
+  "brain_sync_source_url": "",
+  "brain_sync_interval_min": 10
 }

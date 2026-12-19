@@ -342,6 +342,170 @@ class IntelligenceDB:
             "baselineCells": base_n,
         }
 
+    def export_snapshot(self, report_limit=300):
+        lim = max(1, min(500, int(report_limit or 300)))
+        with self._lock:
+            t_rows = self._conn.execute(
+                "SELECT from_cam, to_cam, count, avg_sec, min_sec, max_sec, last_seen FROM camera_transitions ORDER BY count DESC, last_seen DESC LIMIT 500"
+            ).fetchall()
+            b_rows = self._conn.execute(
+                "SELECT cam_id, hour, samples, avg_cars, avg_persons, updated_at FROM camera_baselines ORDER BY cam_id ASC, hour ASC LIMIT 2000"
+            ).fetchall()
+            r_rows = self._conn.execute(
+                "SELECT created_at, cam_id, report_type, summary, details_json FROM study_reports ORDER BY id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        return {
+            "transitions": [
+                {
+                    "from_cam": r["from_cam"],
+                    "to_cam": r["to_cam"],
+                    "count": int(r["count"] or 0),
+                    "avg_sec": float(r["avg_sec"] or 0.0),
+                    "min_sec": float(r["min_sec"] or 0.0),
+                    "max_sec": float(r["max_sec"] or 0.0),
+                    "last_seen": int(r["last_seen"] or 0),
+                }
+                for r in t_rows
+            ],
+            "baselines": [
+                {
+                    "cam_id": r["cam_id"],
+                    "hour": int(r["hour"] or 0),
+                    "samples": int(r["samples"] or 0),
+                    "avg_cars": float(r["avg_cars"] or 0.0),
+                    "avg_persons": float(r["avg_persons"] or 0.0),
+                    "updated_at": int(r["updated_at"] or 0),
+                }
+                for r in b_rows
+            ],
+            "reports": [
+                {
+                    "created_at": int(r["created_at"] or 0),
+                    "cam_id": r["cam_id"] or "",
+                    "report_type": r["report_type"] or "study",
+                    "summary": r["summary"] or "",
+                    "details_json": r["details_json"] or "{}",
+                }
+                for r in r_rows
+            ],
+        }
+
+    def import_snapshot(self, payload):
+        if not isinstance(payload, dict):
+            return {"transitions": 0, "baselines": 0, "reports": 0}
+        t_items = payload.get("transitions") if isinstance(payload.get("transitions"), list) else []
+        b_items = payload.get("baselines") if isinstance(payload.get("baselines"), list) else []
+        r_items = payload.get("reports") if isinstance(payload.get("reports"), list) else []
+
+        t_cnt = 0
+        b_cnt = 0
+        r_cnt = 0
+        with self._lock:
+            for item in t_items:
+                if not isinstance(item, dict):
+                    continue
+                fc = str(item.get("from_cam") or "").strip().upper()[:32]
+                tc = str(item.get("to_cam") or "").strip().upper()[:32]
+                if not fc or not tc or fc == tc:
+                    continue
+                try:
+                    cnt = max(1, int(item.get("count") or 1))
+                    avg_s = float(item.get("avg_sec") or 0.0)
+                    min_s = float(item.get("min_sec") or avg_s)
+                    max_s = float(item.get("max_sec") or avg_s)
+                    last_s = int(item.get("last_seen") or 0)
+                except (TypeError, ValueError):
+                    continue
+                row = self._conn.execute(
+                    "SELECT count, avg_sec, min_sec, max_sec, last_seen FROM camera_transitions WHERE from_cam=? AND to_cam=?",
+                    (fc, tc),
+                ).fetchone()
+                if not row:
+                    self._conn.execute(
+                        "INSERT INTO camera_transitions (from_cam, to_cam, count, avg_sec, min_sec, max_sec, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (fc, tc, cnt, round(avg_s, 2), round(min_s, 2), round(max_s, 2), last_s),
+                    )
+                    t_cnt += 1
+                else:
+                    old_cnt = int(row["count"] or 0)
+                    old_last = int(row["last_seen"] or 0)
+                    if cnt > old_cnt or last_s > old_last:
+                        new_cnt = max(old_cnt, cnt)
+                        new_avg = avg_s if cnt >= old_cnt else float(row["avg_sec"] or avg_s)
+                        new_min = min(float(row["min_sec"] or min_s), min_s)
+                        new_max = max(float(row["max_sec"] or max_s), max_s)
+                        new_last = max(old_last, last_s)
+                        self._conn.execute(
+                            "UPDATE camera_transitions SET count=?, avg_sec=?, min_sec=?, max_sec=?, last_seen=? WHERE from_cam=? AND to_cam=?",
+                            (new_cnt, round(new_avg, 2), round(new_min, 2), round(new_max, 2), new_last, fc, tc),
+                        )
+                        t_cnt += 1
+
+            for item in b_items:
+                if not isinstance(item, dict):
+                    continue
+                cid = str(item.get("cam_id") or "").strip().upper()[:32]
+                if not cid:
+                    continue
+                try:
+                    hr = max(0, min(23, int(item.get("hour") or 0)))
+                    samples = max(1, int(item.get("samples") or 1))
+                    avg_c = max(0.0, float(item.get("avg_cars") or 0.0))
+                    avg_p = max(0.0, float(item.get("avg_persons") or 0.0))
+                    upd = int(item.get("updated_at") or 0)
+                except (TypeError, ValueError):
+                    continue
+                row = self._conn.execute(
+                    "SELECT samples, updated_at FROM camera_baselines WHERE cam_id=? AND hour=?",
+                    (cid, hr),
+                ).fetchone()
+                if not row:
+                    self._conn.execute(
+                        "INSERT INTO camera_baselines (cam_id, hour, samples, avg_cars, avg_persons, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (cid, hr, samples, round(avg_c, 3), round(avg_p, 3), upd),
+                    )
+                    b_cnt += 1
+                elif samples > int(row["samples"] or 0) or upd > int(row["updated_at"] or 0):
+                    self._conn.execute(
+                        "UPDATE camera_baselines SET samples=?, avg_cars=?, avg_persons=?, updated_at=? WHERE cam_id=? AND hour=?",
+                        (samples, round(avg_c, 3), round(avg_p, 3), upd, cid, hr),
+                    )
+                    b_cnt += 1
+
+            for item in reversed(r_items):
+                if not isinstance(item, dict):
+                    continue
+                sum_txt = str(item.get("summary") or "").strip()[:300]
+                if not sum_txt:
+                    continue
+                cid = str(item.get("cam_id") or "").strip().upper()[:32]
+                rtype = str(item.get("report_type") or "study").strip()[:32]
+                try:
+                    created_at = int(item.get("created_at") or 0)
+                except (TypeError, ValueError):
+                    created_at = 0
+                det_raw = item.get("details_json")
+                det_json = det_raw if isinstance(det_raw, str) else json.dumps(det_raw if isinstance(det_raw, dict) else {}, ensure_ascii=False)
+                det_json = det_json[:1000]
+                exists = self._conn.execute(
+                    "SELECT 1 FROM study_reports WHERE created_at=? AND cam_id=? AND summary=? LIMIT 1",
+                    (created_at, cid, sum_txt),
+                ).fetchone()
+                if not exists:
+                    self._conn.execute(
+                        "INSERT INTO study_reports (created_at, cam_id, report_type, summary, details_json) VALUES (?, ?, ?, ?, ?)",
+                        (created_at, cid, rtype, sum_txt, det_json),
+                    )
+                    r_cnt += 1
+
+            if r_cnt > 0:
+                self._conn.execute(
+                    "DELETE FROM study_reports WHERE id NOT IN (SELECT id FROM study_reports ORDER BY created_at DESC, id DESC LIMIT 500)"
+                )
+            self._conn.commit()
+        return {"transitions": t_cnt, "baselines": b_cnt, "reports": r_cnt}
+
     def close(self):
         with self._lock:
             try:
