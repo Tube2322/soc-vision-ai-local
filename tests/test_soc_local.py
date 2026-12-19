@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "1.7.0-local")
+        self.assertEqual(cn["version"], "1.8.0-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -1519,6 +1519,105 @@ class TestNvrCameraDiscoveryAndAngle(unittest.TestCase):
                 self.assertTrue(data["ok"])
                 self.assertEqual(len(data["cameras"]), 3)
                 self.assertIn("discovery", data)
+            finally:
+                srv.shutdown()
+                ctx.shutdown()
+                srv.server_close()
+
+
+class TestIntelligenceAndPersonRelay(unittest.TestCase):
+    def test_motion_gate_and_person_embedder(self):
+        from soc_intelligence import MotionGate, PersonReIDEmbedder
+
+        gate = MotionGate(diff_thresh=22, min_ratio=0.01)
+        static_a = np.full((180, 320, 3), 40, dtype=np.uint8)
+        self.assertTrue(gate.has_motion("CAM-1", static_a))  # first frame initializes
+        self.assertFalse(gate.has_motion("CAM-1", static_a.copy()))  # identical frame skipped
+        moving = static_a.copy()
+        cv2.rectangle(moving, (40, 40), (140, 140), (240, 240, 240), -1)
+        self.assertTrue(gate.has_motion("CAM-1", moving))
+        self.assertGreater(gate.skip_pct(), 0.0)
+
+        emb = PersonReIDEmbedder()
+        red_person = np.zeros((120, 60, 3), dtype=np.uint8)
+        red_person[15:65, :] = (20, 20, 220)   # red upper
+        red_person[65:110, :] = (30, 30, 30)   # dark pants
+        blue_person = np.zeros((120, 60, 3), dtype=np.uint8)
+        blue_person[15:65, :] = (220, 80, 20)  # blue upper
+        blue_person[65:110, :] = (180, 180, 180)
+        v_r1, b1 = emb.embed(red_person)
+        v_r2, _ = emb.embed(np.clip(red_person.astype(np.int16) + 6, 0, 255).astype(np.uint8))
+        v_b, _ = emb.embed(blue_person)
+        self.assertEqual(b1, "outfit-hsv-lab")
+        self.assertGreater(cosine_sim(v_r1, v_r2), cosine_sim(v_r1, v_b))
+
+    def test_person_relay_topology_and_baseline_anomaly(self):
+        from soc_intelligence import IntelligenceDB, PersonRelayMesh
+
+        with tempfile.TemporaryDirectory() as td:
+            db = IntelligenceDB(td)
+            try:
+                mesh = PersonRelayMesh(db, match_threshold=0.72)
+                vec = [0.1] * 96
+                r1 = mesh.observe_person("FD-OD-2-7", 1000.0, vec, outfit="เสื้อสีขาว", plate="ฉจ 8794", vehicle_key="v1")
+                self.assertFalse(r1["relayed"])
+                r2 = mesh.observe_person("FD-IN-LOBBY-1", 1018.0, vec, outfit="เสื้อสีขาว")
+                self.assertTrue(r2["relayed"])
+                self.assertEqual(r2["plate"], "ฉจ 8794")
+                self.assertEqual(r2["route"], ["FD-OD-2-7", "FD-IN-LOBBY-1"])
+                self.assertIn("ฉจ 8794", r2["report"])
+
+                topo = db.get_topology()
+                self.assertEqual(len(topo), 1)
+                self.assertEqual(topo[0]["fromCam"], "FD-OD-2-7")
+                self.assertEqual(topo[0]["toCam"], "FD-IN-LOBBY-1")
+
+                # Baseline learns quiet night hour, then flags unexpected person
+                for _ in range(12):
+                    anom, _ = db.update_baseline("FD-IN-LOBBY-1", 2, 0, 0)
+                    self.assertFalse(anom)
+                anom2, msg2 = db.update_baseline("FD-IN-LOBBY-1", 2, 0, 2)
+                self.assertTrue(anom2)
+                self.assertIn("FD-IN-LOBBY-1", msg2)
+            finally:
+                db.close()
+
+    def test_manual_job_delete_and_intelligence_api(self):
+        with tempfile.TemporaryDirectory() as td:
+            cm = ConfigManager(td, backup_path="")
+            self.assertFalse(cm.get_public_settings()["autoCleanupEnabled"])
+
+            srv, ctx = create_server(host="127.0.0.1", port=0, base_dir=td, data_dir=td)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                ctx.intel_db.add_report("study", "FD-OD-2-7", "รายงานทดสอบข้อความ")
+                with urlreq.urlopen(f"{base}/api/intelligence", timeout=5) as resp:
+                    idata = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(idata["ok"])
+                self.assertEqual(len(idata["reports"]), 1)
+
+                car_b64 = _make_sample_jpeg_b64((20, 120, 220))
+                ctx.store.ingest_event({
+                    "id": "job_clear_1",
+                    "date": "2026-12-19",
+                    "capturedAt": 1797645000000,
+                    "plate": "กข 9999",
+                    "carImg": car_b64,
+                })
+                self.assertEqual(len(ctx.store.list_events("2026-12-19")), 1)
+                req = urlreq.Request(
+                    f"{base}/api/jobs/clear",
+                    data=json.dumps({"date": "2026-12-19"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlreq.urlopen(req, timeout=5) as resp:
+                    cdata = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(cdata["ok"])
+                self.assertEqual(cdata["deletedEvents"], 1)
+                self.assertEqual(len(ctx.store.list_events("2026-12-19")), 0)
             finally:
                 srv.shutdown()
                 ctx.shutdown()

@@ -382,6 +382,36 @@ class LocalStore:
         self._delete_capture_url(cur.get("personImg"))
         return 1
 
+    def delete_events_by_date(self, date_str):
+        """Manually delete all saved events and captured JPEGs for a job date."""
+        d = sanitize_date(date_str)
+        if not d:
+            raise ValueError("รูปแบบวันที่ไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)")
+        deleted_images = 0
+        with self._lock:
+            rows = self._conn.execute("SELECT car_img, person_img FROM events WHERE date = ?", (d,)).fetchall()
+            cur = self._conn.execute("DELETE FROM events WHERE date = ?", (d,))
+            deleted_events = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            self._conn.commit()
+        for r in rows:
+            for url in (r["car_img"], r["person_img"]):
+                if url:
+                    self._delete_capture_url(url)
+                    deleted_images += 1
+        day_dir = os.path.join(self.captures_dir, d)
+        if os.path.isdir(day_dir):
+            try:
+                for fn in os.listdir(day_dir):
+                    fp = os.path.join(day_dir, fn)
+                    if os.path.isfile(fp) and fn.lower().endswith((".jpg", ".jpeg", ".png")):
+                        os.remove(fp)
+                        deleted_images += 1
+                if not os.listdir(day_dir):
+                    os.rmdir(day_dir)
+            except Exception:
+                pass
+        return {"date": d, "deletedEvents": int(deleted_events), "deletedImages": int(deleted_images)}
+
     def list_staff(self):
         with self._lock:
             rows = self._conn.execute("SELECT plate, norm, name, dept FROM staff_plates ORDER BY id ASC").fetchall()

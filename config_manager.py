@@ -12,7 +12,7 @@ import socket
 import threading
 from urllib.parse import urlparse
 
-APP_VERSION = "1.7.0-local"
+APP_VERSION = "1.8.0-local"
 DEFAULT_UPDATE_MANIFEST_URL = "https://github.com/Tube2322/soc-vision-ai-local/releases/latest/download/manifest.json"
 
 DEFAULT_CONFIG = {
@@ -32,6 +32,7 @@ DEFAULT_CONFIG = {
     "tunnel_token": "",
     "tunnel_custom_url": "",
     "incoming_only": True,
+    "auto_cleanup_enabled": False,
 }
 
 
@@ -134,6 +135,7 @@ _BACKUP_KEYS = (
     "nvr_pass",
     "playback_tz_shift_hours",
     "incoming_only",
+    "auto_cleanup_enabled",
     "retention_days",
     "preview_interval_sec",
     "tunnel_enabled",
@@ -296,6 +298,7 @@ class ConfigManager:
             merged["retention_days"] = _clamp_int(merged.get("retention_days"), 1, 365, 30)
             merged["preview_interval_sec"] = _clamp_float(merged.get("preview_interval_sec"), 0.3, 10.0, 1.0)
             merged["incoming_only"] = bool(merged.get("incoming_only", True))
+            merged["auto_cleanup_enabled"] = bool(merged.get("auto_cleanup_enabled", False))
             # PIN lock permanently removed by user preference
             merged["pin_hash"] = ""
             merged["update_manifest_url"] = str(merged.get("update_manifest_url") or DEFAULT_UPDATE_MANIFEST_URL).strip()[:512]
@@ -313,6 +316,7 @@ class ConfigManager:
                 self._cfg["nvr_pass"] = str(self._cfg.get("nvr_pass") or "")
                 self._cfg["playback_tz_shift_hours"] = _clamp_int(self._cfg.get("playback_tz_shift_hours"), -12, 12, 0)
                 self._cfg["incoming_only"] = bool(self._cfg.get("incoming_only", True))
+                self._cfg["auto_cleanup_enabled"] = bool(self._cfg.get("auto_cleanup_enabled", False))
                 self._cfg["retention_days"] = _clamp_int(self._cfg.get("retention_days"), 1, 365, 30)
                 self._cfg["preview_interval_sec"] = _clamp_float(self._cfg.get("preview_interval_sec"), 0.3, 10.0, 1.0)
                 self._cfg["update_manifest_url"] = str(self._cfg.get("update_manifest_url") or DEFAULT_UPDATE_MANIFEST_URL).strip()[:512]
@@ -352,6 +356,7 @@ class ConfigManager:
                 "hasTunnelToken": bool(c.get("tunnel_token")),
                 "tunnelCustomUrl": c.get("tunnel_custom_url") or "",
                 "incomingOnly": bool(c.get("incoming_only", True)),
+                "autoCleanupEnabled": bool(c.get("auto_cleanup_enabled", False)),
             }
 
     def _is_pin_enabled_unlocked(self):
@@ -418,6 +423,9 @@ class ConfigManager:
             if "incomingOnly" in patch or "incoming_only" in patch:
                 raw_inc = patch.get("incomingOnly", patch.get("incoming_only"))
                 c["incoming_only"] = bool(raw_inc) if isinstance(raw_inc, bool) else str(raw_inc).strip().lower() not in ("0", "false", "no", "off")
+            if "autoCleanupEnabled" in patch or "auto_cleanup_enabled" in patch:
+                raw_ac = patch.get("autoCleanupEnabled", patch.get("auto_cleanup_enabled"))
+                c["auto_cleanup_enabled"] = bool(raw_ac) if isinstance(raw_ac, bool) else str(raw_ac).strip().lower() not in ("0", "false", "no", "off")
             # PIN lock permanently removed
             c["pin_hash"] = ""
             c.pop("pin", None)

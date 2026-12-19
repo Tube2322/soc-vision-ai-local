@@ -1640,6 +1640,7 @@
         + '<button type="button" class="scai-btn" data-scai="toggle-staff">🪪 ทะเบียนเจ้าหน้าที่ (' + staffList.length + ')</button>'
         + '<button type="button" class="scai-btn" data-scai="export-excel" ' + (!visible.length ? 'disabled' : '') + '>📊 Excel</button>'
         + '<button type="button" class="scai-btn" data-scai="export-csv" ' + (!visible.length ? 'disabled' : '') + '>📄 CSV</button>'
+        + '<button type="button" class="scai-btn danger" data-scai="clear-job-date" ' + (demoMode || !activeDate ? 'disabled' : '') + ' title="ลบภาพและเคสทั้งหมดของวันที่ ' + escapeHtml(activeDate || '') + ' (หลังเซฟ/ส่งออกรายงานเสร็จแล้ว)">🗑️ ลบงานวันนี้</button>'
         + '<button type="button" class="scai-btn soft" data-scai="refresh" ' + (loading ? 'disabled' : '') + '>↻ รีเฟรช</button>'
         + '<button type="button" class="scai-btn ' + (demoMode ? 'warn' : '') + '" data-scai="toggle-demo">' + (demoMode ? '✕ ปิดพรีวิว' : '🧪 พรีวิว') + '</button>'
         + '<button type="button" class="scai-btn" data-scai="import-local">📥 นำเข้า</button>'
@@ -2055,8 +2056,9 @@
           + '<div style="display:flex;flex-direction:column;gap:10px;">'
           + '<div><div class="scai-step-head"><span class="scai-step-num">1</span><span>ช่วงเวลา &amp; แหล่งภาพ</span></div>'
           + '<div class="scai-remote-pills" style="margin-top:6px;">'
-        + '<button type="button" class="scai-remote-pill ' + (remoteMode === 'playback' ? 'active' : '') + '" data-scai="remote-mode" data-mode="playback">⏪ สแกนย้อนหลัง</button>'
-        + '<button type="button" class="scai-remote-pill ' + (remoteMode === 'live' ? 'active' : '') + '" data-scai="remote-mode" data-mode="live">📡 ดูสดต่อเนื่อง</button>'
+        + '<button type="button" class="scai-remote-pill ' + (remoteMode === 'playback' ? 'active' : '') + '" data-scai="remote-mode" data-mode="playback">⏪ สแกนย้อนหลัง (เก็บภาพเป็นงาน)</button>'
+        + '<button type="button" class="scai-remote-pill ' + (remoteMode === 'live' ? 'active' : '') + '" data-scai="remote-mode" data-mode="live">📡 ดูสด (รายงานข้อความ)</button>'
+        + '<button type="button" class="scai-remote-pill ' + (remoteMode === 'study' ? 'active' : '') + '" data-scai="remote-mode" data-mode="study">🧠 เฝ้าเรียนรู้ 24 ชม. (ข้อความ)</button>'
         + '<button type="button" class="scai-remote-pill ' + (remoteMode === 'test' ? 'active' : '') + '" data-scai="remote-mode" data-mode="test">📸 ภาพสด 1 เฟรม</button>'
         + '</div>';
 
@@ -2243,6 +2245,56 @@
           + '</div>';
       }
       html += '</section>';
+
+      /* 1.5 Text-Only Realtime / 24-7 Study Mode, Person Re-ID Relay & Auto-Topology */
+      var intelObj = (cameraNode && cameraNode.intelligence) || null;
+      var pJourneys = (ag && Array.isArray(ag.personJourneys)) ? ag.personJourneys : [];
+      var stStats = (ag && ag.studyStats) || null;
+      var intelReps = (intelObj && Array.isArray(intelObj.reports)) ? intelObj.reports : [];
+      var intelTopo = (intelObj && Array.isArray(intelObj.topology)) ? intelObj.topology : [];
+      var intelSum = (intelObj && intelObj.summary) || { reportsCount: 0, learnedLinks: 0, baselineCells: 0 };
+      if (pJourneys.length > 0 || intelReps.length > 0 || intelTopo.length > 0 || stStats || remoteMode === 'study' || remoteMode === 'live') {
+        html += '<section class="scai-panel" style="padding:12px 14px;">'
+          + '<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">'
+          + '<div style="display:flex;align-items:center;gap:7px;"><b style="font-size:13.5px;color:var(--text);">🧠 รายงานข้อความอัตโนมัติ · Person Re-ID &amp; ผังเชื่อมกล้อง</b>'
+          + '<span class="scai-proof-pill info">ไม่บันทึกภาพลงดิสก์ในโหมดสด/เฝ้าเรียนรู้</span></div>'
+          + '<div style="display:flex;flex-wrap:wrap;gap:6px;font-size:11px;color:var(--muted);">'
+          + (stStats ? ('<span>⚡ ประหยัด CPU (Motion-Gate): <b>' + escapeHtml(stStats.motionSkipPct || 0) + '%</b></span>') : '')
+          + '<span>🗺️ เส้นทางกล้องที่เรียนรู้: <b>' + (intelSum.learnedLinks || intelTopo.length || 0) + '</b></span>'
+          + '<span>📊 Baseline โซน/ชั่วโมง: <b>' + (intelSum.baselineCells || 0) + '</b></span>'
+          + '<span>📝 รายงานสะสม: <b>' + (intelSum.reportsCount || intelReps.length || 0) + '</b></span>'
+          + '</div></div>';
+        if (pJourneys.length > 0) {
+          html += '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">'
+            + pJourneys.slice(0, 6).map(function (pj) {
+              var rTxt = Array.isArray(pj.route) ? pj.route.join('→') : (pj.lastCam || '');
+              return '<span class="scai-relay-chip">🚶 ' + escapeHtml(pj.outfit || 'บุคคล')
+                + (pj.plate ? (' (รถ ' + escapeHtml(pj.plate) + ')') : '')
+                + ' · ' + escapeHtml(rTxt) + '</span>';
+            }).join('')
+            + '</div>';
+        }
+        if (intelTopo.length > 0) {
+          html += '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">'
+            + intelTopo.slice(0, 8).map(function (lk) {
+              return '<span class="scai-proof-pill" style="background:#f8fafc;border-color:#e2e8f0;color:#334155;">🗺️ '
+                + escapeHtml(lk.fromCam) + '→' + escapeHtml(lk.toCam) + ' ~' + escapeHtml(lk.avgSec) + 'วิ (x' + lk.count + ')</span>';
+            }).join('')
+            + '</div>';
+        }
+        if (intelReps.length > 0) {
+          html += '<div style="max-height:140px;overflow-y:auto;border:1px solid var(--line);border-radius:8px;padding:6px 9px;background:#fafbfc;font-size:11.5px;display:flex;flex-direction:column;gap:4px;">'
+            + intelReps.slice(0, 12).map(function (rp) {
+              return '<div style="display:flex;gap:8px;align-items:baseline;">'
+                + '<span style="color:var(--muted);font-family:\'IBM Plex Mono\',monospace;font-size:10.5px;flex-shrink:0;">' + escapeHtml(formatTime(rp.createdAt)) + '</span>'
+                + '<span style="color:var(--text);">' + escapeHtml(rp.summary) + '</span></div>';
+            }).join('')
+            + '</div>';
+        } else {
+          html += '<div style="font-size:11.5px;color:var(--muted);">ยังไม่มีรายงานข้อความ — เลือกโหมด <b>🧠 เฝ้าเรียนรู้ 24 ชม.</b> หรือ <b>📡 ดูสด</b> เพื่อเริ่มเรียนรู้ผังเชื่อมกล้องและติดตามคนทั้งตึกแบบไม่เปลืองพื้นที่ดิสก์</div>';
+        }
+        html += '</section>';
+      }
 
       /* 2. Dedicated Detail Monitor Screen + Case Nav + Detection Timeline */
       var selIdx = selectedEv ? visible.findIndex(function (x) { return x.id === selectedEv.id; }) : -1;
@@ -2634,6 +2686,31 @@
 
       var exportBtn = container.querySelector('[data-scai="export-excel"]');
       if (exportBtn) exportBtn.addEventListener('click', function () { exportExcel(visible, 'xlsx'); });
+      var clearJobBtn = container.querySelector('[data-scai="clear-job-date"]');
+      if (clearJobBtn) clearJobBtn.addEventListener('click', function () {
+        if (demoMode || !activeDate) return;
+        if (!window.confirm('ยืนยันลบภาพและเคสตรวจจับทั้งหมดของวันที่ ' + activeDate + '?\n(กดยกเลิกถ้ายังไม่ได้เซฟ/ส่งออกรายงาน Excel หรือ CSV)')) return;
+        clearJobBtn.disabled = true;
+        var hdrs = { 'Content-Type': 'application/json', 'X-SOC-Client': isRemoteConsole ? 'remote' : 'local' };
+        var tok = getToken();
+        if (tok) hdrs.Authorization = 'Bearer ' + tok;
+        fetch('/api/jobs/clear', {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ date: activeDate })
+        }).then(function (r) { return r.json(); }).then(function (res) {
+          if (res && res.ok) {
+            onFlash('🗑️ ลบงานวันที่ ' + res.date + ' แล้ว (' + res.deletedEvents + ' เคส, ' + res.deletedImages + ' ภาพ)');
+            loadEvents();
+          } else {
+            onFlash((res && res.error) || 'ลบงานไม่สำเร็จ');
+            render();
+          }
+        }).catch(function () {
+          onFlash('ลบงานไม่สำเร็จ');
+          render();
+        });
+      });
       var exportCsvBtn = container.querySelector('[data-scai="export-csv"]');
       if (exportCsvBtn) exportCsvBtn.addEventListener('click', function () { exportExcel(visible, 'csv'); });
       var refreshBtn = container.querySelector('[data-scai="refresh"]');

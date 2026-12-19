@@ -27,6 +27,7 @@ import torch
 from ultralytics import YOLO
 
 from nvr_cameras import DEFAULT_CAMERAS, load_camera_registry
+from soc_intelligence import IntelligenceDB, MotionGate, PersonReIDEmbedder, PersonRelayMesh
 from soc_vision_reid import (
     AdaptiveSpeedController,
     CaptureDedupMemory,
@@ -138,6 +139,10 @@ last_preview_ts = [0.0]
 recent_plates = []  # [{ts, plate, conf, cam, car_b64, car_path}]
 MESH = None
 DEDUP_MEM = None
+INTEL_DB = None
+PERSON_MESH = None
+PERSON_EMBEDDER = None
+MOTION_GATE = None
 CPU_GUARD = CpuLoadGuard()
 AGENT_STATE = {
     "done_cams": 0,
@@ -165,6 +170,8 @@ AGENT_STATE = {
     "active_eyes": [],
     "hunt_queue": None,
     "verify_audit": None,
+    "person_journeys": [],
+    "study_stats": None,
     "frames_processed": 0,
     "cams_opened": 0,
     "cams_failed": 0,
@@ -259,6 +266,8 @@ def send_heartbeat(cfg, state, mode, date_str, start_t="", end_t="", current_cam
             "memoryCount": MESH.memory_db.count_vehicles() if MESH else 0,
             "reidBackend": MESH.embedder.backend if MESH else "",
             "activeJourneys": MESH.get_live_summary(6) if MESH else [],
+            "personJourneys": PERSON_MESH.get_active_journeys(8) if PERSON_MESH else [],
+            "studyStats": AGENT_STATE.get("study_stats"),
             "huntQueue": AGENT_STATE.get("hunt_queue"),
             "verifyAudit": AGENT_STATE.get("verify_audit"),
             "message": message[:200],
@@ -545,7 +554,9 @@ def match_recent_plate(ev_ts, window_sec=240):
         return best
 
 
-def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, out_dir, start_t="", end_t="", max_sec=0, count_done=True, mission="plate_person", target_plate="", target_color="", speed_mode="auto", hunt_queue=None, hunt_task=None, stop_event=None, sync_clock=None, audit_tracker=None):
+def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, out_dir, start_t="", end_t="", max_sec=0, count_done=True, mission="plate_person", target_plate="", target_color="", speed_mode="auto", hunt_queue=None, hunt_task=None, stop_event=None, sync_clock=None, audit_tracker=None, save_images=None):
+    if save_images is None:
+        save_images = (mode in ("playback", "test"))
     # Plate & hybrid cams use Main Stream (1) for sharp plates; park-only uses Sub Stream (2) in live mode
     stream_code = 1 if (cam["role"] in ("plate", "hybrid") or mode == "playback") else 2
     url = build_rtsp_url(cfg, cam["ch"], mode, stream_code, start_dt, end_dt)
@@ -885,10 +896,29 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                             continue
                     dt_obj = datetime.fromtimestamp(sim_ts)
                     ts_tag = dt_obj.strftime("%Y%m%d_%H%M%S")
+                    if PERSON_MESH is not None and PERSON_EMBEDDER is not None:
+                        p_rvec, _ = PERSON_EMBEDDER.embed(p_crop)
+                        if p_rvec:
+                            PERSON_MESH.observe_person(cam["id"], sim_ts, p_rvec, outfit=p_outfit)
+                    if not save_images:
+                        color_txt = f" · เสื้อสี{shirt_color}" if shirt_color else ""
+                        if INTEL_DB is not None:
+                            INTEL_DB.add_report("person_live", cam["id"], f"🚶 พบบุคคล{color_txt} ที่ {cam['id']} (รายงานข้อความ · ไม่บันทึกภาพ)")
+                        if DEDUP_MEM is not None:
+                            DEDUP_MEM.mark_captured("person_only", date_str, cam["id"], sim_ts, event_id=f"txt_{cam['id']}_{ts_tag}_p{ptid}", person_outfit=p_outfit, person_emb=p_emb)
+                        send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, f"รายงานข้อความ: พบบุคคล{color_txt} ที่ {cam_label}")
+                        continue
                     p_path = os.path.join(out_dir, f"{ts_tag}_{cam['id']}_p{ptid}.jpg")
                     cv2.imwrite(p_path, frame)
                     p_b64 = encode_jpg_b64(frame)
                     color_txt = f" · เสื้อสี{shirt_color}" if shirt_color else ""
+                    if not save_images:
+                        if INTEL_DB is not None:
+                            INTEL_DB.add_report("plate_live", cam["id"], f"🚗 พบรถ {st['plate'] or 'ไม่ชัด'} ({st['v_type']} {st['v_color']}) ที่ {cam['id']} (รายงานข้อความ)")
+                        if DEDUP_MEM is not None:
+                            DEDUP_MEM.mark_captured("plate_only", date_str, cam["id"], sim_ts, event_id=f"txt_{cam['id']}_{ts_tag}_{tid}", plate=st["plate"], vehicle_key=st.get("vehicle_key", ""))
+                        send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, f"รายงานข้อความ: พบรถ {st['plate'] or 'ไม่ชัด'} ที่ {cam_label}")
+                        continue
                     ev = {
                         "id": f"{cam['id']}_{ts_tag}_p{ptid}",
                         "date": date_str,
@@ -944,9 +974,12 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                 car_crop = frame[max(0, by1):min(fh, by2), max(0, bx1):min(fw, bx2)]
                 dt_obj = datetime.fromtimestamp(sim_ts)
                 ts_tag = dt_obj.strftime("%Y%m%d_%H%M%S")
-                car_path = os.path.join(out_dir, f"{ts_tag}_{cam['id']}_id{tid}_car.jpg")
-                cv2.imwrite(car_path, frame)
-                car_b64 = encode_jpg_b64(frame)
+                car_path = ""
+                car_b64 = ""
+                if save_images:
+                    car_path = os.path.join(out_dir, f"{ts_tag}_{cam['id']}_id{tid}_car.jpg")
+                    cv2.imwrite(car_path, frame)
+                    car_b64 = encode_jpg_b64(frame)
 
                 journey = MESH.report_vehicle(
                     cam["id"], cam["zone"], cam["role"], sim_ts,
@@ -1005,6 +1038,13 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                                 AGENT_STATE["dedup_skipped"] += 1
                             print(f"[DEDUP] ข้ามถ่ายป้ายซ้ำ {cam['id']}: {dup_rsn}", flush=True)
                             continue
+                    if not save_images:
+                        if INTEL_DB is not None:
+                            INTEL_DB.add_report("plate_live", cam["id"], f"🚗 พบรถ {st['plate'] or 'ไม่ชัด'} ({st['v_type']} {st['v_color']}) ที่ {cam['id']} (รายงานข้อความ)")
+                        if DEDUP_MEM is not None:
+                            DEDUP_MEM.mark_captured("plate_only", date_str, cam["id"], sim_ts, event_id=f"txt_{cam['id']}_{ts_tag}_{tid}", plate=st["plate"], vehicle_key=st.get("vehicle_key", ""))
+                        send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, f"รายงานข้อความ: พบรถ {st['plate'] or 'ไม่ชัด'} ที่ {cam_label}")
+                        continue
                     ev = {
                         "id": f"{cam['id']}_{ts_tag}_{tid}",
                         "date": date_str,
@@ -1051,9 +1091,12 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                         break
                 if exiting_pbox is not None:
                     dt_obj = datetime.fromtimestamp(sim_ts)
-                    p_path = os.path.join(out_dir, f"{st['ts_tag']}_{cam['id']}_id{tid}_person.jpg")
-                    cv2.imwrite(p_path, frame)
-                    p_b64 = encode_jpg_b64(frame)
+                    p_path = ""
+                    p_b64 = ""
+                    if save_images:
+                        p_path = os.path.join(out_dir, f"{st['ts_tag']}_{cam['id']}_id{tid}_person.jpg")
+                        cv2.imwrite(p_path, frame)
+                        p_b64 = encode_jpg_b64(frame)
                     st["saved_person"] = True
 
                     px1, py1, px2, py2 = [int(v) for v in exiting_pbox]
@@ -1088,9 +1131,27 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                     if MESH and st.get("vehicle_key"):
                         _, driver_match, _ = MESH.memory_db.verify_driver_owner(st["vehicle_key"], driver_emb, driver_outfit)
                         MESH.mark_driver_exited(st["vehicle_key"], cam["id"])
+                    if PERSON_MESH is not None and PERSON_EMBEDDER is not None:
+                        p_rvec, _ = PERSON_EMBEDDER.embed(p_crop)
+                        if p_rvec:
+                            PERSON_MESH.observe_person(
+                                cam["id"], sim_ts, p_rvec,
+                                outfit=driver_outfit, plate=plate, vehicle_key=st.get("vehicle_key", ""),
+                            )
 
                     matched_target = bool(t_plate_norm and plate and t_plate_norm in _norm_plate(plate))
                     if t_plate_norm and plate and not matched_target:
+                        continue
+                    if not save_images:
+                        if INTEL_DB is not None:
+                            INTEL_DB.add_report(
+                                "vehicle_exit_live", cam["id"],
+                                f"🚪 คนลงจากรถ {plate or 'ไม่ชัด'} ({driver_outfit or 'บุคคล'}) ที่ {cam['id']} · {driver_match or 'บันทึกความจำแล้ว'} (รายงานข้อความ)",
+                                {"plate": plate, "outfit": driver_outfit, "route": route_path},
+                            )
+                        if DEDUP_MEM is not None:
+                            DEDUP_MEM.mark_captured("vehicle_exit", date_str, cam["id"], sim_ts, event_id=f"txt_{cam['id']}_{st['ts_tag']}_{tid}", plate=plate, vehicle_key=st.get("vehicle_key", ""))
+                        send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, f"รายงานข้อความ: คนลงจากรถ {plate or 'ไม่ชัด'} ที่ {cam_label}")
                         continue
                     if DEDUP_MEM is not None:
                         is_dup, dup_rsn = DEDUP_MEM.is_duplicate("vehicle_exit", date_str, cam["id"], sim_ts, plate=plate, vehicle_key=st.get("vehicle_key", ""))
@@ -1100,6 +1161,13 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                             print(f"[DEDUP] ข้ามถ่ายรถ+คนซ้ำ {cam['id']}: {dup_rsn}", flush=True)
                             continue
                     ev_id = f"{cam['id']}_{st['ts_tag']}_{tid}"
+                    if not save_images:
+                        if INTEL_DB is not None:
+                            INTEL_DB.add_report("plate_live", cam["id"], f"🚗 พบรถ {st['plate'] or 'ไม่ชัด'} ({st['v_type']} {st['v_color']}) ที่ {cam['id']} (รายงานข้อความ)")
+                        if DEDUP_MEM is not None:
+                            DEDUP_MEM.mark_captured("plate_only", date_str, cam["id"], sim_ts, event_id=f"txt_{cam['id']}_{ts_tag}_{tid}", plate=st["plate"], vehicle_key=st.get("vehicle_key", ""))
+                        send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, f"รายงานข้อความ: พบรถ {st['plate'] or 'ไม่ชัด'} ที่ {cam_label}")
+                        continue
                     ev = {
                         "id": ev_id,
                         "date": date_str,
@@ -1179,7 +1247,7 @@ def main():
             pass
     ap = argparse.ArgumentParser(description="SOC Parking AI Vision Agent (18 NVR6 cameras)")
     ap.add_argument("--config", default="config.json")
-    ap.add_argument("--mode", choices=["playback", "live", "test"], default="playback")
+    ap.add_argument("--mode", choices=["playback", "live", "study", "test"], default="playback")
     ap.add_argument("--date", default=datetime.now().strftime("%Y-%m-%d"), help="YYYY-MM-DD (ค.ศ.)")
     ap.add_argument("--start", default="06:00", help="HH:MM")
     ap.add_argument("--end", default="08:00", help="HH:MM")
@@ -1315,6 +1383,10 @@ def main():
     mem_db_path = os.path.join(data_dir, "soc_vision_memory.db")
     MESH = CooperativeMesh(mem_db_path, use_deep=True, models_dir=models_dir)
     DEDUP_MEM = CaptureDedupMemory(mem_db_path)
+    INTEL_DB = IntelligenceDB(data_dir)
+    PERSON_EMBEDDER = PersonReIDEmbedder()
+    PERSON_MESH = PersonRelayMesh(INTEL_DB)
+    MOTION_GATE = MotionGate()
     engine_label = f"{yolo_backend} · {PLATE_LOCATOR.backend} · {reader.backend} · {MESH.embedder.backend}"
     with status_lock:
         AGENT_STATE["device"] = engine_label
@@ -1499,13 +1571,15 @@ def main():
         done_msg = f"สแกนภาพจริงแล้ว {f_proc:,} เฟรม ({c_open} กล้อง) พบ {AGENT_STATE['events_found']} รายการ{fail_note}" + (f" · {va_summary}" if va_summary else "")
         print(f"=== {done_msg} ===", flush=True)
         send_heartbeat(cfg, "done", "playback", args.date, args.start, args.end, "", done_msg)
+    elif args.mode == "study":
+        run_study_loop(selected_cams, cfg, resolved_model_path, args.date, duration_min=int(args.duration_min or 0), workers=int(args.workers or 3))
     else:
         cam_desc = f"{len(selected_cams)} กล้อง" if len(selected_cams) > 1 else f"{selected_cams[0]['id']} (D{selected_cams[0]['ch']})"
         dur_txt = f" · ตั้งเวลา {AGENT_STATE['duration_min']} นาที" if AGENT_STATE["duration_min"] > 0 else " · ต่อเนื่อง"
-        send_heartbeat(cfg, "running", "live", args.date, "", "", cam_desc, f"กำลังดูสดพร้อมกรอบ AI ({cam_desc}{dur_txt})...")
+        send_heartbeat(cfg, "running", "live", args.date, "", "", cam_desc, f"กำลังดูสดแบบรายงานข้อความ ({cam_desc}{dur_txt})...")
         if len(selected_cams) <= 4 or use_gpu:
             with ThreadPoolExecutor(max_workers=len(selected_cams)) as ex:
-                futs = [ex.submit(process_camera, cam, cfg, YOLO(resolved_model_path, task="detect"), reader, "live", args.date, None, None, out_dir, "", "", 0, True, args.mission, args.target_plate, args.target_color, args.speed_mode) for cam in selected_cams]
+                futs = [ex.submit(process_camera, cam, cfg, YOLO(resolved_model_path, task="detect"), reader, "live", args.date, None, None, out_dir, "", "", 0, True, args.mission, args.target_plate, args.target_color, args.speed_mode, None, None, None, None, None, False) for cam in selected_cams]
                 for f in futs:
                     f.result()
         else:
@@ -1518,7 +1592,7 @@ def main():
                     break
                 batch, cursor = MESH.pick_priority_batch(selected_cams, batch_size=patrol_workers, cursor=cursor)
                 with ThreadPoolExecutor(max_workers=len(batch)) as ex:
-                    futs = [ex.submit(process_camera, cam, cfg, YOLO(resolved_model_path, task="detect"), reader, "live", args.date, None, None, out_dir, "", "", patrol_sec, False, args.mission, args.target_plate, args.target_color, args.speed_mode) for cam in batch]
+                    futs = [ex.submit(process_camera, cam, cfg, YOLO(resolved_model_path, task="detect"), reader, "live", args.date, None, None, out_dir, "", "", patrol_sec, False, args.mission, args.target_plate, args.target_color, args.speed_mode, None, None, None, None, None, False) for cam in batch]
                     for f in futs:
                         f.result()
         if AGENT_STATE["duration_min"] > 0:
@@ -1530,6 +1604,128 @@ def main():
             done_msg = f"ดูสดครบ {AGENT_STATE['duration_min']} นาทีแล้ว ({cam_desc}, {AGENT_STATE['frames_processed']:,} เฟรม) พบ {AGENT_STATE['events_found']} รายการ"
             print(f"=== {done_msg} ===", flush=True)
             send_heartbeat(cfg, "done", "live", args.date, "", "", cam_desc, done_msg)
+
+
+def run_study_loop(selected_cams, cfg, resolved_model_path, date_str, duration_min=0, workers=3):
+    """24/7 low-CPU study mode: motion-gated sub-stream round-robin, NO JPEG saved to disk.
+    Continuously updates Online Memory, Hourly Scene Baselines, Auto-Topology, and text reports.
+    """
+    if not selected_cams:
+        return
+    cam_desc = f"{len(selected_cams)} กล้อง"
+    start_ms = time.time() * 1000.0
+    send_heartbeat(cfg, "running", "study", date_str, "", "", cam_desc, f"🧠 เริ่มโหมดเฝ้าเรียนรู้ 24 ชม. ({cam_desc} · รายงานข้อความอย่างเดียว ไม่เก็บภาพ)")
+    model = YOLO(resolved_model_path, task="detect")
+    model_lock = threading.Lock()
+    batch_size = max(1, min(int(workers or 3), 3, len(selected_cams)))
+    cursor = 0
+    last_hb = 0.0
+
+    def _study_one(cam):
+        url = build_rtsp_url(cfg, cam["ch"], "live", 2)
+        cap = None
+        try:
+            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+            if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
+                cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 3000)
+            if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+                cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 3000)
+            if not cap.isOpened():
+                with status_lock:
+                    AGENT_STATE["cams_failed"] += 1
+                return
+            ok, frame = cap.read()
+            if not ok or frame is None or getattr(frame, "size", 0) == 0:
+                return
+            with status_lock:
+                AGENT_STATE["frames_processed"] += 1
+            if MOTION_GATE is not None and not MOTION_GATE.has_motion(cam["id"], frame):
+                return
+
+            with model_lock:
+                res = model.predict(frame, classes=[0, 2, 3, 5, 7], conf=0.35, verbose=False)
+            cars = []
+            persons = []
+            if res and res[0].boxes is not None:
+                for b in res[0].boxes:
+                    cid = int(b.cls[0])
+                    xyxy = [float(v) for v in b.xyxy[0].tolist()]
+                    if cid == 0:
+                        persons.append(xyxy)
+                    else:
+                        cars.append((xyxy, cid))
+
+            now_ts = time.time()
+            hr = datetime.fromtimestamp(now_ts).hour
+            if INTEL_DB is not None:
+                is_anom, anom_msg = INTEL_DB.update_baseline(cam["id"], hr, len(cars), len(persons))
+                if is_anom and anom_msg:
+                    INTEL_DB.add_report("anomaly", cam["id"], f"⚠️ {anom_msg}")
+
+            fh, fw = frame.shape[:2]
+            if PERSON_MESH is not None and PERSON_EMBEDDER is not None:
+                for pbox in persons[:4]:
+                    px1, py1, px2, py2 = max(0, int(pbox[0])), max(0, int(pbox[1])), min(fw, int(pbox[2])), min(fh, int(pbox[3]))
+                    if px2 - px1 < 16 or py2 - py1 < 24:
+                        continue
+                    pcrop = frame[py1:py2, px1:px2]
+                    pvec, _ = PERSON_EMBEDDER.embed(pcrop)
+                    if pvec:
+                        outfit = extract_outfit_thai(frame, pbox, detect_color_thai)
+                        PERSON_MESH.observe_person(cam["id"], now_ts, pvec, outfit=outfit)
+
+            if MESH is not None and cars:
+                for cbox, cls_id in cars[:2]:
+                    bx1, by1, bx2, by2 = max(0, int(cbox[0])), max(0, int(cbox[1])), min(fw, int(cbox[2])), min(fh, int(cbox[3]))
+                    if bx2 - bx1 < 24 or by2 - by1 < 24:
+                        continue
+                    ccrop = frame[by1:by2, bx1:bx2]
+                    v_type = format_vehicle_label(cls_id, cbox)
+                    v_col = detect_color_thai(ccrop)
+                    MESH.report_vehicle(cam["id"], cam["zone"], cam["role"], now_ts, "", 0, v_type, v_col, ccrop, car_b64="", car_path="")
+        except Exception:
+            pass
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+
+    while True:
+        if duration_min > 0 and (time.time() * 1000.0 - start_ms) >= duration_min * 60000.0:
+            break
+        batch = []
+        for _ in range(batch_size):
+            batch.append(selected_cams[cursor % len(selected_cams)])
+            cursor += 1
+        with ThreadPoolExecutor(max_workers=len(batch)) as ex:
+            list(ex.map(_study_one, batch))
+
+        now_s = time.time()
+        cpu_now = CPU_GUARD.sample_cpu() if hasattr(CPU_GUARD, "sample_cpu") else 0.0
+        if now_s - last_hb >= 3.0:
+            last_hb = now_s
+            isum = INTEL_DB.get_summary() if INTEL_DB is not None else {}
+            st_stats = {
+                "motionSkipPct": MOTION_GATE.skip_pct() if MOTION_GATE is not None else 0.0,
+                "learnedLinks": int(isum.get("learnedLinks") or 0),
+                "reportsCount": int(isum.get("reportsCount") or 0),
+                "baselineCells": int(isum.get("baselineCells") or 0),
+                "activePersons": len(PERSON_MESH.get_active_journeys(20)) if PERSON_MESH is not None else 0,
+                "cpuPct": round(float(cpu_now or 0.0), 1),
+            }
+            with status_lock:
+                AGENT_STATE["study_stats"] = st_stats
+                AGENT_STATE["cpu_pct"] = st_stats["cpuPct"]
+            send_heartbeat(
+                cfg, "running", "study", date_str, "", "", cam_desc,
+                f"🧠 เฝ้าเรียนรู้ 24 ชม. · ประหยัด CPU {st_stats['motionSkipPct']}% · เส้นทางกล้อง {st_stats['learnedLinks']} เส้น · รายงาน {st_stats['reportsCount']} ข้อความ",
+            )
+        time.sleep(1.5 if cpu_now > 75.0 else 0.3)
+
+    if duration_min > 0:
+        send_heartbeat(cfg, "done", "study", date_str, "", "", cam_desc, f"จบโหมดเฝ้าเรียนรู้ครบ {duration_min} นาทีแล้ว")
 
 
 if __name__ == "__main__":

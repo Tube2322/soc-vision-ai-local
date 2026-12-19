@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from config_manager import APP_VERSION, ConfigManager, get_lan_ips
 from local_store import LocalStore, clean_cameras, clean_str, sanitize_date, sanitize_id
 from nvr_cameras import discover_and_classify_all_cameras, load_camera_registry
+from soc_intelligence import IntelligenceDB
 from tunnel_manager import TunnelManager
 from updater import (
     MAX_ZIP_BYTES,
@@ -107,7 +108,7 @@ def probe_missing_ai_packages(py_exe):
 def normalize_command(raw):
     c = raw if isinstance(raw, dict) else {}
     op = c.get("op") if c.get("op") in ("start", "stop", "snapshot") else "start"
-    mode = c.get("mode") if c.get("mode") in ("live", "playback", "test") else ("test" if op == "snapshot" else "live")
+    mode = c.get("mode") if c.get("mode") in ("live", "playback", "study", "test") else ("test" if op == "snapshot" else "live")
     mission = c.get("mission") if c.get("mission") in ("plate_person", "plate_only", "person_only") else "plate_person"
     try:
         workers = max(1, min(6, int(round(float(c.get("workers") or 4)))))
@@ -479,6 +480,8 @@ class JobController:
             "memoryCount": max(0, int(round(float(s.get("memoryCount") or 0)))),
             "reidBackend": clean_str(s.get("reidBackend"), 32),
             "activeJourneys": clean_journeys(s.get("activeJourneys")),
+            "personJourneys": s.get("personJourneys") if isinstance(s.get("personJourneys"), list) else [],
+            "studyStats": s.get("studyStats") if isinstance(s.get("studyStats"), dict) else None,
             "huntQueue": hq_clean,
             "verifyAudit": va_clean,
             "updatedAt": now_ms,
@@ -857,6 +860,7 @@ class AppContext:
         self.started_at = time.time()
         self.config_mgr = ConfigManager(self.base_dir)
         self.store = LocalStore(self.data_dir)
+        self.intel_db = IntelligenceDB(self.data_dir)
         self.tokens = TokenManager(secret_path=os.path.join(self.data_dir, ".session_secret"))
         self.worker_key = secrets.token_hex(24)
         self._on_restart = on_restart
@@ -922,22 +926,21 @@ class AppContext:
         return True
 
     def _retention_loop(self):
-        # Run initial retention cleanup shortly after boot, then every 6 hours
-        try:
-            days = self.config_mgr.get_config().get("retention_days", 30)
-            res = self.store.cleanup_old_data(days)
-            if res["deletedEvents"] or res["deletedDirs"]:
-                self.controller.log(
-                    f"[RETENTION] ล้างข้อมูลเก่ากว่า {days} วัน: ลบ {res['deletedEvents']} เคส, {res['deletedDirs']} โฟลเดอร์"
-                )
-        except Exception:
-            pass
-        while not self._stop_evt.wait(6 * 3600):
+        # Auto-cleanup is OFF by default so saved job images are kept until user deletes them manually
+        while not self._stop_evt.is_set():
             try:
-                days = self.config_mgr.get_config().get("retention_days", 30)
-                self.store.cleanup_old_data(days)
+                cfg = self.config_mgr.get_config()
+                if cfg.get("auto_cleanup_enabled", False):
+                    days = cfg.get("retention_days", 30)
+                    res = self.store.cleanup_old_data(days)
+                    if res["deletedEvents"] or res["deletedDirs"]:
+                        self.controller.log(
+                            f"[RETENTION] ล้างข้อมูลเก่ากว่า {days} วัน: ลบ {res['deletedEvents']} เคส, {res['deletedDirs']} โฟลเดอร์"
+                        )
             except Exception:
                 pass
+            if self._stop_evt.wait(6 * 3600):
+                break
 
     def lan_urls(self):
         return [f"http://{ip}:{self.port}" for ip in get_lan_ips()]
@@ -1018,6 +1021,16 @@ class AppContext:
         threading.Thread(target=_run, daemon=True).start()
         return True, "เริ่มค้นหากล้องทั้งหมดใน NVR6 และแบ่งมุมอัตโนมัติแล้ว"
 
+    def get_intelligence_snapshot(self):
+        try:
+            return {
+                "reports": self.intel_db.list_reports(25),
+                "topology": self.intel_db.get_topology(20),
+                "summary": self.intel_db.get_summary(),
+            }
+        except Exception:
+            return {"reports": [], "topology": [], "summary": {"reportsCount": 0, "learnedLinks": 0, "baselineCells": 0}}
+
     def get_camera_node_status(self):
         cfg = self.config_mgr.get_config()
         tun = self.tunnel.get_status()
@@ -1042,6 +1055,7 @@ class AppContext:
             "dataDir": self.data_dir,
             "cameras": self.get_cameras(),
             "cameraDiscovery": self.get_discovery_status(),
+            "intelligence": self.get_intelligence_snapshot(),
         }
 
     def shutdown(self, keep_tunnel=False):
@@ -1051,6 +1065,7 @@ class AppContext:
         else:
             self.tunnel.shutdown()
         self.controller.stop_job()
+        self.intel_db.close()
         self.store.close()
 
 
@@ -1221,6 +1236,21 @@ def _make_handler(ctx):
                     self._send_bytes(200, f.read(), ctype)
                 return
 
+            if path == "/api/jobs/clear":
+                self._maybe_note_remote()
+                d = sanitize_date(body.get("date") or "")
+                if not d:
+                    self._send_json(400, {"error": "ต้องระบุวันที่รูปแบบ YYYY-MM-DD"})
+                    return
+                try:
+                    res = ctx.store.delete_events_by_date(d)
+                except ValueError as ex:
+                    self._send_json(400, {"error": str(ex)})
+                    return
+                ctx.controller.log(f"[JOB] ลบภาพและเคสของวันที่ {d} แล้ว ({res['deletedEvents']} เคส, {res['deletedImages']} ไฟล์)")
+                self._send_json(200, {"ok": True, **res})
+                return
+
             if path == "/api/cameras/discover":
                 self._maybe_note_remote()
                 max_ch = 64
@@ -1251,6 +1281,12 @@ def _make_handler(ctx):
                     "recentLogs": ctx.controller.get_recent_logs(40),
                     "tunnel": ctx.tunnel.get_status(),
                 })
+                return
+
+            if path == "/api/intelligence":
+                self._maybe_note_remote()
+                snap = ctx.get_intelligence_snapshot()
+                self._send_json(200, {"ok": True, **snap})
                 return
 
             if path == "/api/cameras":
@@ -1329,6 +1365,21 @@ def _make_handler(ctx):
                 return
 
             if not self._require_auth():
+                return
+
+            if path == "/api/jobs/clear":
+                self._maybe_note_remote()
+                d = sanitize_date(body.get("date") or "")
+                if not d:
+                    self._send_json(400, {"error": "ต้องระบุวันที่รูปแบบ YYYY-MM-DD"})
+                    return
+                try:
+                    res = ctx.store.delete_events_by_date(d)
+                except ValueError as ex:
+                    self._send_json(400, {"error": str(ex)})
+                    return
+                ctx.controller.log(f"[JOB] ลบภาพและเคสของวันที่ {d} แล้ว ({res['deletedEvents']} เคส, {res['deletedImages']} ไฟล์)")
+                self._send_json(200, {"ok": True, **res})
                 return
 
             if path == "/api/cameras/discover":
@@ -1423,6 +1474,12 @@ def _make_handler(ctx):
                     "settings": updated,
                     "pinRequired": ctx.config_mgr.is_pin_enabled(),
                 })
+                return
+
+            if path == "/api/intelligence":
+                self._maybe_note_remote()
+                snap = ctx.get_intelligence_snapshot()
+                self._send_json(200, {"ok": True, **snap})
                 return
 
             if path == "/api/cameras":
