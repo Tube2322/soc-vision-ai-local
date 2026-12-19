@@ -54,6 +54,7 @@ from soc_vision_reid import (
     extract_outfit_thai,
     format_vehicle_label,
     frame_has_motion,
+    is_likely_golf_cart,
     merge_convoy_hunt_tasks,
     preflight_nvr_rtsp,
     register_dynamic_cameras,
@@ -100,6 +101,8 @@ def _extract_detections(res, fallback_tracks, sim_ts):
 
     for box, cls, conf, raw_tid in zip(xyxy_list, cls_list, conf_list, id_list):
         cls_i = int(cls)
+        if cls_i not in (0, 2, 5, 7):
+            continue
         conf_f = float(conf)
         if cls_i == 0 and conf_f < 0.40:
             continue
@@ -904,7 +907,7 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
         else:
             t_inf0 = time.perf_counter()
             imgsz = 480 if stream_code == 2 else 640
-            res = model.track(frame, persist=True, classes=[0, 2, 3, 5, 7], conf=0.28, imgsz=imgsz, verbose=False)[0]
+            res = model.track(frame, persist=True, classes=[0, 2, 5, 7], conf=0.28, imgsz=imgsz, verbose=False)[0]
             infer_ms = (time.perf_counter() - t_inf0) * 1000.0
             cpu_info = CPU_GUARD.recommend_max_speed(infer_ms=infer_ms)
             speed_ctrl.set_speed_cap(cpu_info["maxSpeed"])
@@ -919,7 +922,9 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
         car_tracks, _parked_ignored = incoming_filter.filter_tracks(car_tracks, stream_frame_idx, sim_ts)
         fh, fw = frame.shape[:2]
         car_tracks, _roi_ignored = entrance_roi.filter_tracks(car_tracks, fw, fh)
-        _parked_ignored += _roi_ignored
+        _pre_cart = len(car_tracks)
+        car_tracks = [(tid, box, cid) for tid, box, cid in car_tracks if not is_likely_golf_cart(box, fw, fh, cls_id=cid)]
+        _parked_ignored += _roi_ignored + (_pre_cart - len(car_tracks))
         if _parked_ignored:
             with status_lock:
                 AGENT_STATE["parked_ignored"] += int(_parked_ignored)
@@ -1880,7 +1885,7 @@ def run_study_loop(selected_cams, cfg, resolved_model_path, date_str, duration_m
                 return
 
             with model_lock:
-                res = model.predict(frame, classes=[0, 2, 3, 5, 7], conf=0.35, verbose=False)
+                res = model.predict(frame, classes=[0, 2, 5, 7], conf=0.35, verbose=False)
             cars = []
             persons = []
             if res and res[0].boxes is not None:

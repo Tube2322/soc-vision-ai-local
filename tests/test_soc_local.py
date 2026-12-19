@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.1.0-local")
+        self.assertEqual(cn["version"], "2.1.1-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -2245,6 +2245,46 @@ class TestBrainSyncAndVault(unittest.TestCase):
                 )
             self.assertEqual(len(pushed), 1)
             self.assertEqual(pushed[0]["plate"], "กข 1234")
+
+    def test_v211_automobile_only_excludes_motorcycle_and_golf_cart(self):
+        from unittest.mock import MagicMock
+        from soc_vision_reid import is_likely_golf_cart
+
+        # Motorcycle class always excluded
+        self.assertTrue(is_likely_golf_cart([200, 150, 380, 260], 640, 360, cls_id=3))
+        # Small foreground boxy golf cart excluded when no plate
+        self.assertTrue(is_likely_golf_cart([260, 180, 340, 260], 640, 360, cls_id=2, plate=""))
+        # Normal foreground automobile kept
+        self.assertFalse(is_likely_golf_cart([200, 150, 380, 260], 640, 360, cls_id=2, plate=""))
+        # Any vehicle with confirmed Thai plate kept
+        self.assertFalse(is_likely_golf_cart([260, 180, 340, 260], 640, 360, cls_id=2, plate="กข 1234"))
+
+        # _extract_detections must drop cls == 3 while keeping cls in (0, 2, 5, 7)
+        spa = self._import_spa()
+
+        class _Arr:
+            def __init__(self, data):
+                self._data = data
+            def tolist(self):
+                return self._data
+            def int(self):
+                return self
+
+        boxes = MagicMock()
+        boxes.xyxy = _Arr([
+            [100, 100, 260, 220],  # car (cls 2) keep
+            [260, 120, 320, 220],  # motorcycle (cls 3) drop
+            [350, 100, 520, 230],  # truck (cls 7) keep
+            [540, 140, 580, 240],  # person (cls 0) keep
+        ])
+        boxes.cls = _Arr([2, 3, 7, 0])
+        boxes.conf = _Arr([0.6, 0.9, 0.6, 0.6])
+        boxes.id = _Arr([1, 2, 3, 4])
+        res = MagicMock()
+        res.boxes = boxes
+        _, p_tracks, _, c_tracks = spa._extract_detections(res, {}, 1000.0)
+        self.assertEqual([t[0] for t in p_tracks], [4])
+        self.assertEqual([t[0] for t in c_tracks], [1, 3])
 
 
 if __name__ == "__main__":

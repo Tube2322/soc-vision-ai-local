@@ -1469,6 +1469,21 @@ class EntranceZoneFilter:
         return kept, ignored
 
 
+def is_likely_golf_cart(box, fw, fh, cls_id=2, plate=""):
+    """Exclude motorcycles (cls 3) and small boxy foreground hospital golf carts."""
+    if norm_plate(plate):
+        return False
+    if int(cls_id) == 3:
+        return True
+    w = max(1.0, float(box[2]) - float(box[0]))
+    h = max(1.0, float(box[3]) - float(box[1]))
+    w_n = w / max(1.0, float(fw or 1))
+    by_n = float(box[3]) / max(1.0, float(fh or 1))
+    aspect = w / h
+    # shortcut: geometry+no-plate filter for standard golf carts; upgrade to custom YOLO class if 8-seat shuttle carts mimic vans
+    return by_n >= 0.42 and w_n < 0.15 and aspect < 1.18
+
+
 def compute_crop_sharpness(crop_bgr):
     """Laplacian variance sharpness score; returns 100.0 if cv2/crop unavailable."""
     if cv2 is None or crop_bgr is None or not hasattr(crop_bgr, "size") or crop_bgr.size == 0:
