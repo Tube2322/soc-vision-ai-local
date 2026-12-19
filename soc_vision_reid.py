@@ -1285,7 +1285,11 @@ class VehicleHuntQueue:
         with self._lock:
             candidates = [dict(it) for it in self._items]
         if t_norm:
-            candidates = [it for it in candidates if it["plateNorm"] and (t_norm in it["plateNorm"] or it["plateNorm"] in t_norm)]
+            candidates = [
+                it for it in candidates
+                if (not it["plateNorm"] and it.get("entryCam") in MAIN_ENTRANCE_CAMS)
+                or (it["plateNorm"] and (t_norm in it["plateNorm"] or it["plateNorm"] in t_norm))
+            ]
         candidates.sort(key=lambda it: it["entryTs"])
 
         total = len(candidates)
@@ -1467,6 +1471,72 @@ class EntranceZoneFilter:
                 continue
             kept.append(item)
         return kept, ignored
+
+
+class EntrancePairConfirmer:
+    """Confirms hospital entry ONLY when a vehicle is seen by BOTH pinned entrance cameras (FD-OD-5-8 & FD-OD-5-7) within max_gap_sec."""
+
+    def __init__(self, required_cams=("FD-OD-5-8", "FD-OD-5-7"), max_gap_sec=45.0, dedup_window_sec=15.0):
+        self.required = [str(c).strip().upper() for c in required_cams]
+        self.max_gap_sec = max(5.0, float(max_gap_sec))
+        self.dedup_window_sec = max(1.0, float(dedup_window_sec))
+        self._lock = threading.Lock()
+        self._sightings = {c: [] for c in self.required}
+        self._last_confirmed_ts = -1e9
+
+    def record(self, cam_id, ts, vehicle_key="", plate="", v_type="", v_color=""):
+        cid = str(cam_id or "").strip().upper()
+        ts_f = float(ts)
+        with self._lock:
+            if cid not in self._sightings:
+                return None
+            item = {
+                "cam": cid, "ts": ts_f, "vehicleKey": str(vehicle_key or ""),
+                "plate": str(plate or ""), "vType": str(v_type or ""),
+                "vColor": str(v_color or ""), "used": False,
+            }
+            self._sightings[cid].append(item)
+            for k in self._sightings:
+                self._sightings[k] = [x for x in self._sightings[k] if (ts_f - x["ts"]) <= 180.0]
+            partners = [c for c in self.required if c != cid]
+            if not partners:
+                return None
+            best_other = None
+            best_score = -1.0
+            for pcam in partners:
+                for o in self._sightings.get(pcam, []):
+                    if o["used"]:
+                        continue
+                    gap = abs(ts_f - o["ts"])
+                    if gap > self.max_gap_sec:
+                        continue
+                    score = (self.max_gap_sec - gap)
+                    if item["vehicleKey"] and o["vehicleKey"] and item["vehicleKey"] == o["vehicleKey"]:
+                        score += 100.0
+                    elif item["vColor"] and o["vColor"] and item["vColor"] == o["vColor"]:
+                        score += 20.0
+                    if score > best_score:
+                        best_score = score
+                        best_other = o
+            if best_other is None:
+                return None
+            if abs(ts_f - self._last_confirmed_ts) < self.dedup_window_sec:
+                item["used"] = True
+                return None
+            item["used"] = True
+            best_other["used"] = True
+            self._last_confirmed_ts = max(ts_f, best_other["ts"])
+            return {
+                "confirmed": True,
+                "entryCam": self.required[0],
+                "cams": list(self.required),
+                "entryTs": min(ts_f, best_other["ts"]),
+                "confirmedTs": max(ts_f, best_other["ts"]),
+                "vehicleKey": item["vehicleKey"] or best_other["vehicleKey"],
+                "plate": item["plate"] or best_other["plate"],
+                "vType": item["vType"] or best_other["vType"],
+                "vColor": item["vColor"] or best_other["vColor"],
+            }
 
 
 def is_likely_golf_cart(box, fw, fh, cls_id=2, plate=""):

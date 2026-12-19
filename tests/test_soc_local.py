@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.1.3-local")
+        self.assertEqual(cn["version"], "2.1.4-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -2336,6 +2336,30 @@ class TestBrainSyncAndVault(unittest.TestCase):
                 "06:30", "06:30", count_done=False, mission="plate_person", save_images=False,
             )
         self.assertGreaterEqual(spa.AGENT_STATE["motion_skipped"], 1)
+
+    def test_v214_entrance_pair_confirmer_and_target_plate_unplated_entrance(self):
+        from soc_vision_reid import EntrancePairConfirmer, VehicleHuntQueue
+
+        pc = EntrancePairConfirmer(("FD-OD-5-8", "FD-OD-5-7"), max_gap_sec=45.0)
+        # Single sighting on FD-OD-5-8 must wait for partner FD-OD-5-7
+        self.assertIsNone(pc.record("FD-OD-5-8", 1000.0, v_type="เก๋ง", v_color="ขาว"))
+        # Sighting > 45s later (90s) must NOT confirm
+        self.assertIsNone(pc.record("FD-OD-5-7", 1090.0, v_type="เก๋ง", v_color="ขาว"))
+        # Partner sighting 12s after a fresh FD-OD-5-8 sighting confirms entry
+        self.assertIsNone(pc.record("FD-OD-5-8", 1200.0, v_type="SUV", v_color="ดำ"))
+        conf = pc.record("FD-OD-5-7", 1212.0, v_type="SUV", v_color="ดำ")
+        self.assertIsNotNone(conf)
+        self.assertTrue(conf["confirmed"])
+        self.assertEqual(conf["cams"], ["FD-OD-5-8", "FD-OD-5-7"])
+        self.assertAlmostEqual(conf["entryTs"], 1200.0)
+
+        # Target-plate filter must KEEP unplated entrance sightings so Stage 2 reads the plate
+        hq = VehicleHuntQueue()
+        hq.add_sighting("", "FD-OD-5-8", 1200.0)
+        s2 = [{"id": "FD-OD-1-1", "ch": 1, "role": "plate", "zone": "Z1"}]
+        plan = hq.build_hunt_plan(s2, 1190.0, 1400.0, target_plate="8794")
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0]["entryCam"], "FD-OD-5-8")
 
 
 if __name__ == "__main__":

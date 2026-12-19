@@ -40,6 +40,7 @@ from soc_vision_reid import (
     CaptureDedupMemory,
     CooperativeMesh,
     CpuLoadGuard,
+    EntrancePairConfirmer,
     EntranceZoneFilter,
     IncomingVehicleFilter,
     PlateVoteBuffer,
@@ -677,7 +678,7 @@ def match_recent_plate(ev_ts, window_sec=240):
         return best
 
 
-def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, out_dir, start_t="", end_t="", max_sec=0, count_done=True, mission="plate_person", target_plate="", target_color="", speed_mode="auto", hunt_queue=None, hunt_task=None, stop_event=None, sync_clock=None, audit_tracker=None, save_images=None, force_main_stream=False):
+def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, out_dir, start_t="", end_t="", max_sec=0, count_done=True, mission="plate_person", target_plate="", target_color="", speed_mode="auto", hunt_queue=None, hunt_task=None, stop_event=None, sync_clock=None, audit_tracker=None, save_images=None, force_main_stream=False, entrance_confirmer=None, on_confirmed_entry=None):
     if isinstance(model, str):
         model = _get_thread_yolo(model)
     if save_images is None:
@@ -1191,7 +1192,49 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                             recent_plates.pop(0)
                     print(f"[{dt_obj.strftime('%H:%M:%S')}] {cam['id']} ป้าย='{plate}' ({conf}%) {v_type} สี{v_color} · เส้นทาง={'->'.join(st['route'])}")
 
-                if hunt_queue is not None and hunt_task is None and (is_pinned_entrance or cam["role"] in ("plate", "hybrid")):
+                # Rule 1: Pinned entrances (FD-OD-5-8 + FD-OD-5-7) in plate_person mode are Trigger-Only (no evidence JPG/card)
+                if is_pinned_entrance and mission == "plate_person":
+                    if entrance_confirmer is not None and hunt_task is None:
+                        confirmed = entrance_confirmer.record(
+                            cam["id"], sim_ts,
+                            vehicle_key=st.get("vehicle_key", ""),
+                            plate=st.get("plate") or plate,
+                            v_type=st.get("v_type", v_type),
+                            v_color=st.get("v_color", v_color),
+                        )
+                        if confirmed is None:
+                            print(f"[{dt_obj.strftime('%H:%M:%S')}] [ENTRANCE-WAIT] พบรถที่ {cam['id']} รอคอนเฟิร์มจากกล้องทางเข้าคู่อีกตัว...", flush=True)
+                            continue
+                        if hunt_queue is not None:
+                            hunt_queue.add_sighting(
+                                confirmed["plate"], confirmed["entryCam"], confirmed["entryTs"],
+                                vehicle_key=confirmed["vehicleKey"], v_type=confirmed["vType"], v_color=confirmed["vColor"],
+                            )
+                            with status_lock:
+                                AGENT_STATE["hunt_queue"] = hunt_queue.get_summary()
+                        with status_lock:
+                            AGENT_STATE["entrance_triggers"] += 1
+                        trig_msg = "✅ คอนเฟิร์มรถเข้า รพ. (ผ่านทั้ง FD-OD-5-8 + FD-OD-5-7) → ปล่อยกล้องอื่นไล่ตามทันที!"
+                        send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, trig_msg)
+                        print(f"[{dt_obj.strftime('%H:%M:%S')}] [CONFIRMED-ENTRY] {trig_msg} ({confirmed['vType']} สี{confirmed['vColor']})", flush=True)
+                        if on_confirmed_entry is not None:
+                            on_confirmed_entry(confirmed)
+                        continue
+                    if hunt_queue is not None and hunt_task is None:
+                        hunt_queue.add_sighting(
+                            st.get("plate") or plate, cam["id"], sim_ts,
+                            vehicle_key=st.get("vehicle_key", ""), v_type=st.get("v_type", v_type), v_color=st.get("v_color", v_color),
+                        )
+                        with status_lock:
+                            AGENT_STATE["hunt_queue"] = hunt_queue.get_summary()
+                    with status_lock:
+                        AGENT_STATE["entrance_triggers"] += 1
+                    trig_msg = f"🚗 พบรถเข้าทางเข้า {cam_label} → ส่งต่อ 10 ตาไล่จับป้ายและจุดจอด"
+                    send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, trig_msg)
+                    print(f"[{dt_obj.strftime('%H:%M:%S')}] [TRIGGER] {trig_msg} ({st['v_type']} สี{st['v_color']})", flush=True)
+                    continue
+
+                if hunt_queue is not None and hunt_task is None and cam["role"] in ("plate", "hybrid"):
                     hunt_queue.add_sighting(
                         st.get("plate") or plate, cam["id"], sim_ts,
                         vehicle_key=st.get("vehicle_key", ""), v_type=st.get("v_type", v_type), v_color=st.get("v_color", v_color),
@@ -1201,15 +1244,6 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                 if audit_tracker is not None and hunt_task is None and cam["role"] in ("plate", "hybrid"):
                     if not _norm_plate(st.get("plate") or plate):
                         audit_tracker.record_unreadable_plate(cam["id"], sim_ts, st.get("vehicle_key", ""))
-
-                # Rule 1: Pinned entrance (FD-OD-5-8) in plate_person mode is Trigger-Only (no evidence JPG/card)
-                if is_pinned_entrance and mission == "plate_person":
-                    with status_lock:
-                        AGENT_STATE["entrance_triggers"] += 1
-                    trig_msg = f"🚗 พบรถเข้าทางเข้า {cam_label} → ส่งต่อ 10 ตาไล่จับป้ายและจุดจอด"
-                    send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, trig_msg)
-                    print(f"[{dt_obj.strftime('%H:%M:%S')}] [TRIGGER] {trig_msg} ({st['v_type']} สี{st['v_color']})", flush=True)
-                    continue
 
                 # Rule 2: Plate/Hybrid cameras capture Shot #1 only when Thai plate is confirmed (or in plate_only mode)
                 if mission == "plate_only" or (mission == "plate_person" and cam["role"] in ("plate", "hybrid")):
@@ -1633,15 +1667,67 @@ def main():
                     print(f"[SYNC] {s_msg}", flush=True)
                     send_heartbeat(cfg, "running", "playback", args.date, args.start, args.end, "", s_msg, ai_reason=s_msg)
 
-                    workers = _effective_workers(args.workers, 10, len(stage1))
-                    with ThreadPoolExecutor(max_workers=workers) as ex:
-                        futs = [ex.submit(process_camera, cam, cfg, resolved_model_path, reader, "playback", args.date, sl_s_dt, sl_e_dt, out_dir, sl_s_dt.strftime("%H:%M"), sl_e_dt.strftime("%H:%M"), 0, False, args.mission, args.target_plate, args.target_color, args.speed_mode, epoch_queue, None, None, sync_clock, audit_tracker) for cam in stage1]
-                        for f in futs:
-                            f.result()
+                    has_both_entrances = ({"FD-OD-5-8", "FD-OD-5-7"}.issubset({c["id"] for c in stage1}))
+                    pair_confirmer = EntrancePairConfirmer(("FD-OD-5-8", "FD-OD-5-7"), max_gap_sec=45.0) if has_both_entrances else None
+                    topo_w = INTEL_DB.get_outbound_weights(stage1[0]["id"]) if (INTEL_DB is not None and stage1) else None
+                    instant_ex = ThreadPoolExecutor(max_workers=1) if stage2 else None
+                    instant_futs = []
+                    dispatched_lock = threading.Lock()
+                    dispatched_ts = []
 
-                    # Immediately hunt any vehicles seen in this synchronized 5-minute epoch (merging overlapping convoys)
+                    def _on_confirmed_entry(conf_item):
+                        if not stage2 or instant_ex is None:
+                            return
+                        e_ts = float(conf_item["entryTs"])
+                        with dispatched_lock:
+                            dispatched_ts.append(e_ts)
+                        def _run_instant():
+                            tmp_q = VehicleHuntQueue()
+                            tmp_q.add_sighting(
+                                conf_item.get("plate", ""), conf_item.get("entryCam", "FD-OD-5-8"), e_ts,
+                                vehicle_key=conf_item.get("vehicleKey", ""), v_type=conf_item.get("vType", ""), v_color=conf_item.get("vColor", ""),
+                            )
+                            i_tasks = tmp_q.build_hunt_plan(
+                                stage2, e_ts, min(end_dt.timestamp(), e_ts + 180.0),
+                                lead_sec=0.0, follow_sec=180.0, target_plate=args.target_plate,
+                                topology_weights=topo_w,
+                            )
+                            if not i_tasks:
+                                return
+                            itask = i_tasks[0]
+                            t_ws = datetime.fromtimestamp(itask["winStartTs"])
+                            t_we = datetime.fromtimestamp(itask["winEndTs"])
+                            i_workers = max(4, min(8, int(args.workers or 10) - len(stage1)))
+                            i_workers = _effective_workers(i_workers, 8, len(itask["parkCams"]))
+                            i_msg = f"⚡ ไล่ตามทันที ({itask['plate']}) · {t_ws.strftime('%H:%M:%S')}–{t_we.strftime('%H:%M:%S')} ({i_workers} ตาคู่ขนานกับทางเข้า)"
+                            print(f"[INSTANT-HUNT] {i_msg}", flush=True)
+                            send_heartbeat(
+                                cfg, "running", "playback", args.date, args.start, args.end, itask["entryCam"], i_msg,
+                                ai_reason=i_msg, ai_decision={"time": t_ws.strftime("%H:%M:%S"), "cam": itask["entryCam"], "camId": itask["entryCam"], "prevSpeed": 16, "speed": 1, "cars": 1, "persons": 0, "action": "hunt_jump", "reason": i_msg},
+                            )
+                            i_stop = threading.Event()
+                            i_clock = SyncClockController(itask["winStartTs"], itask["winEndTs"], slice_sec=180.0, max_skew_sec=5.0)
+                            with ThreadPoolExecutor(max_workers=i_workers) as lex:
+                                lfuts = [lex.submit(process_camera, cam, cfg, resolved_model_path, reader, "playback", args.date, t_ws, t_we, out_dir, t_ws.strftime("%H:%M"), t_we.strftime("%H:%M"), 0, False, args.mission, args.target_plate, args.target_color, args.speed_mode, epoch_queue, itask, i_stop, i_clock, None) for cam in itask["parkCams"]]
+                                for lf in lfuts:
+                                    lf.result()
+                        with dispatched_lock:
+                            instant_futs.append(instant_ex.submit(_run_instant))
+
+                    workers = _effective_workers(args.workers, 10, len(stage1))
+                    try:
+                        with ThreadPoolExecutor(max_workers=workers) as ex:
+                            futs = [ex.submit(process_camera, cam, cfg, resolved_model_path, reader, "playback", args.date, sl_s_dt, sl_e_dt, out_dir, sl_s_dt.strftime("%H:%M"), sl_e_dt.strftime("%H:%M"), 0, False, args.mission, args.target_plate, args.target_color, args.speed_mode, epoch_queue, None, None, sync_clock, audit_tracker, None, False, pair_confirmer, (_on_confirmed_entry if stage2 else None)) for cam in stage1]
+                            for f in futs:
+                                f.result()
+                        for inf in list(instant_futs):
+                            inf.result()
+                    finally:
+                        if instant_ex is not None:
+                            instant_ex.shutdown(wait=True)
+
+                    # Hunt any remaining vehicles in this slice that were NOT already dispatched by instant chase
                     if stage2:
-                        topo_w = INTEL_DB.get_outbound_weights(stage1[0]["id"]) if (INTEL_DB is not None and stage1) else None
                         raw_tasks = epoch_queue.build_hunt_plan(
                             stage2, sl_s, min(end_dt.timestamp(), sl_e + 180.0),
                             lead_sec=0.0, follow_sec=180.0, target_plate=args.target_plate,
@@ -1649,7 +1735,8 @@ def main():
                         )
                         for t_item in raw_tasks:
                             hunt_queue.add_sighting(t_item["plate"], t_item["entryCam"], t_item["entryTs"], vehicle_key=t_item["vehicleKey"])
-                        convoy_tasks = merge_convoy_hunt_tasks(raw_tasks)
+                        pending_tasks = [t for t in raw_tasks if not any(abs(t["entryTs"] - dt) <= 5.0 for dt in dispatched_ts)]
+                        convoy_tasks = merge_convoy_hunt_tasks(pending_tasks)
                         for task in convoy_tasks:
                             targets = task.get("targets") or [task]
                             for tgt in targets:
