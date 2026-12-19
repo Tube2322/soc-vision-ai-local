@@ -817,6 +817,7 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
 
         # Ignore already-parked stationary cars & outside public road / wrong-way departing cars at FD-OD-5-8
         car_tracks, _parked_ignored = incoming_filter.filter_tracks(car_tracks, stream_frame_idx, sim_ts)
+        fh, fw = frame.shape[:2]
         car_tracks, _roi_ignored = entrance_roi.filter_tracks(car_tracks, fw, fh)
         _parked_ignored += _roi_ignored
         if _parked_ignored:
