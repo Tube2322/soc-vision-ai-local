@@ -43,7 +43,7 @@ exit /b 1
 
 :DO_INSTALL
 echo Using Python: %PY_EXE% %PY_ARGS%
-"%PY_EXE%" %PY_ARGS% -m pip install --upgrade opencv-python ultralytics torchvision easyocr requests onnxruntime openvino
+"%PY_EXE%" %PY_ARGS% -m pip install --upgrade opencv-python ultralytics torchvision easyocr requests onnxruntime openvino rapidocr-onnxruntime
 if not exist config.json (
   copy config.example.json config.json >nul
   echo.

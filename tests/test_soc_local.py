@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.1.8-local")
+        self.assertEqual(cn["version"], "2.1.9-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -2587,6 +2587,76 @@ class TestBrainSyncAndVault(unittest.TestCase):
                 self.assertEqual(j_exit["state"], "exited_no_park")
             finally:
                 mesh.memory_db.close()
+
+    def test_v219_fast_clip_motion_filter_and_rapidocr(self):
+        from datetime import datetime
+        from unittest.mock import MagicMock, patch
+        import io
+        import urllib.error
+        import nvr_cameras as nc
+
+        # 1) has_nvr_motion & filter_cams_with_motion
+        s_dt = datetime(2026, 12, 19, 6, 30, 0)
+        e_dt = datetime(2026, 12, 19, 6, 32, 0)
+        cams = [
+            {"id": "FD-OD-4-6", "ch": 25},
+            {"id": "FD-OD-2-7", "ch": 16},
+            {"id": "FD-OD-6-2", "ch": 35},
+        ]
+        with patch.object(nc, "has_nvr_motion", side_effect=[True, False, None]):
+            kept = nc.filter_cams_with_motion("127.0.0.1", "admin", "pw", cams, s_dt, e_dt)
+            self.assertEqual([c["id"] for c in kept], ["FD-OD-4-6", "FD-OD-6-2"])
+        # All False -> safe fallback keeps all cameras
+        with patch.object(nc, "has_nvr_motion", return_value=False):
+            kept_all = nc.filter_cams_with_motion("127.0.0.1", "admin", "pw", cams, s_dt, e_dt)
+            self.assertEqual([c["id"] for c in kept_all], ["FD-OD-4-6", "FD-OD-2-7", "FD-OD-6-2"])
+
+        # 2) download_nvr_clip HTTP 200 & HTTP 404 circuit breaker
+        nc._ISAPI_DOWNLOAD_DISABLED["flag"] = False
+        try:
+            class _FakeResp:
+                def __init__(self, data):
+                    self._bio = io.BytesIO(data)
+                def read(self, n=-1):
+                    return self._bio.read(n)
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            fake_opener = MagicMock()
+            fake_opener.open.return_value = _FakeResp(b"X" * 8192)
+            with tempfile.TemporaryDirectory() as td, \
+                 patch("urllib.request.build_opener", return_value=fake_opener):
+                out_mp4 = os.path.join(td, "clip.mp4")
+                res = nc.download_nvr_clip("127.0.0.1", "admin", "pw", 25, 2, s_dt, e_dt, out_mp4)
+                self.assertEqual(res, out_mp4)
+                self.assertTrue(os.path.isfile(out_mp4))
+
+            fake_opener_404 = MagicMock()
+            fake_opener_404.open.side_effect = urllib.error.HTTPError("http://x", 404, "Not Found", {}, None)
+            with tempfile.TemporaryDirectory() as td, \
+                 patch("urllib.request.build_opener", return_value=fake_opener_404):
+                res404 = nc.download_nvr_clip("127.0.0.1", "admin", "pw", 25, 2, s_dt, e_dt, os.path.join(td, "c2.mp4"))
+                self.assertEqual(res404, "")
+                self.assertTrue(nc._ISAPI_DOWNLOAD_DISABLED["flag"])
+        finally:
+            nc._ISAPI_DOWNLOAD_DISABLED["flag"] = False
+
+        # 3) MultiBackendOCR prefers RapidOCR-ONNX when installed
+        spa = self._import_spa()
+        fake_rapid_mod = MagicMock()
+        fake_rapid_instance = MagicMock()
+        fake_rapid_instance.return_value = ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "กข 1234", 0.96]], 0.01)
+        fake_rapid_mod.RapidOCR.return_value = fake_rapid_instance
+        with patch.dict(sys.modules, {"rapidocr_onnxruntime": fake_rapid_mod}), \
+             patch("importlib.util.find_spec", side_effect=lambda name: object() if name == "rapidocr_onnxruntime" else None):
+            ocr = spa.MultiBackendOCR(use_gpu=False)
+            self.assertEqual(ocr.backend, "RapidOCR-ONNX")
+            parsed = ocr.readtext(np.zeros((20, 40, 3), dtype=np.uint8))
+            self.assertEqual(len(parsed), 1)
+            self.assertEqual(parsed[0][1], "กข 1234")
+            self.assertAlmostEqual(parsed[0][2], 0.96, places=2)
 
 
 if __name__ == "__main__":

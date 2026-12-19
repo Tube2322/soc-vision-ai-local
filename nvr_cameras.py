@@ -754,6 +754,122 @@ def search_nvr_motion_windows(nvr_ip, nvr_user, nvr_pass, ch, start_dt, end_dt, 
         return []
 
 
+_ISAPI_DOWNLOAD_DISABLED = {"flag": False}
+
+
+def download_nvr_clip(nvr_ip, nvr_user, nvr_pass, ch, stream_code, start_dt, end_dt, out_path, timeout=20.0):
+    """Download a Hikvision recording slice via ISAPI ContentMgmt/download over LAN HTTP.
+    Returns out_path on success, or "" if unsupported/failed (caller falls back to RTSP).
+    """
+    if _ISAPI_DOWNLOAD_DISABLED["flag"]:
+        return ""
+    ip = str(nvr_ip or "").strip()
+    pw = str(nvr_pass or "")
+    user = str(nvr_user or "admin").strip()
+    if not ip or not pw or start_dt is None or end_dt is None or not out_path:
+        return ""
+    s_utc = (start_dt - timedelta(hours=7)).strftime("%Y%m%dT%H%M%SZ")
+    e_utc = (end_dt - timedelta(hours=7)).strftime("%Y%m%dT%H%M%SZ")
+    track_id = int(ch) * 100 + int(stream_code)
+    playback_uri = f"rtsp://{ip}/Streaming/tracks/{track_id}/?starttime={s_utc}&amp;endtime={e_utc}"
+    body = f"<downloadRequest><playbackURI>{playback_uri}</playbackURI></downloadRequest>".encode("utf-8")
+    url = f"http://{ip}/ISAPI/ContentMgmt/download"
+    max_bytes = 80 * 1024 * 1024
+    written = 0
+    try:
+        mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        mgr.add_password(None, url, user, pw)
+        opener = urllib.request.build_opener(urllib.request.HTTPDigestAuthHandler(mgr))
+        req = urllib.request.Request(
+            url, data=body,
+            headers={"Content-Type": "application/xml", "User-Agent": "SOC-Vision-AI-Local"},
+            method="POST",
+        )
+        with opener.open(req, timeout=timeout) as resp, open(out_path, "wb") as f:
+            while written < max_bytes:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                written += len(chunk)
+        if written >= 4096:
+            return out_path
+    except urllib.error.HTTPError as ex:
+        if ex.code in (403, 404, 405, 501):
+            _ISAPI_DOWNLOAD_DISABLED["flag"] = True
+    except Exception:
+        pass
+    try:
+        if os.path.exists(out_path):
+            os.remove(out_path)
+    except Exception:
+        pass
+    return ""
+
+
+def has_nvr_motion(nvr_ip, nvr_user, nvr_pass, ch, start_dt, end_dt, timeout=2.5):
+    """Quick ISAPI VMD check for a single camera window.
+    Returns True if motion recorded, False if explicitly empty, or None if unknown/unsupported.
+    """
+    ip = str(nvr_ip or "").strip()
+    pw = str(nvr_pass or "")
+    user = str(nvr_user or "admin").strip()
+    if not ip or not pw or start_dt is None or end_dt is None:
+        return None
+    s_utc = (start_dt - timedelta(hours=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    e_utc = (end_dt - timedelta(hours=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    track_id = int(ch) * 100 + 1
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<CMSearchDescription>'
+        '<searchID>SOC-VISION-VMD</searchID>'
+        f'<trackIDList><trackID>{track_id}</trackID></trackIDList>'
+        f'<timeSpanList><timeSpan><startTime>{s_utc}</startTime><endTime>{e_utc}</endTime></timeSpan></timeSpanList>'
+        '<metadataList><metadataDescriptor>//recordType.meta.std-cgi.com/VMD</metadataDescriptor></metadataList>'
+        '<maxResults>20</maxResults>'
+        '<searchResultPostion>0</searchResultPostion>'
+        '</CMSearchDescription>'
+    ).encode("utf-8")
+    url = f"http://{ip}/ISAPI/ContentMgmt/search"
+    try:
+        mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        mgr.add_password(None, url, user, pw)
+        opener = urllib.request.build_opener(urllib.request.HTTPDigestAuthHandler(mgr))
+        req = urllib.request.Request(
+            url, data=body,
+            headers={"Content-Type": "application/xml", "User-Agent": "SOC-Vision-AI-Local"},
+            method="POST",
+        )
+        with opener.open(req, timeout=timeout) as resp:
+            xml_bytes = resp.read(512 * 1024)
+        if b"<CMSearchResult" not in xml_bytes:
+            return None
+        windows = parse_isapi_search_windows(
+            xml_bytes, min_ts=start_dt.timestamp(), max_ts=end_dt.timestamp()
+        )
+        return bool(windows)
+    except Exception:
+        return None
+
+
+def filter_cams_with_motion(nvr_ip, nvr_user, nvr_pass, cams, start_dt, end_dt, timeout=2.5):
+    """Filter Stage 2 cameras to only those with VMD motion (or unknown status).
+    Falls back to the full list if NVR returns False for every camera (e.g. VMD disabled).
+    """
+    cam_list = list(cams or [])
+    if len(cam_list) <= 2 or not str(nvr_ip or "").strip() or not str(nvr_pass or "") or start_dt is None or end_dt is None:
+        return cam_list
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+
+    with _TPE(max_workers=min(8, len(cam_list))) as ex:
+        results = list(ex.map(
+            lambda c: has_nvr_motion(nvr_ip, nvr_user, nvr_pass, c["ch"], start_dt, end_dt, timeout=timeout),
+            cam_list,
+        ))
+    kept = [c for c, r in zip(cam_list, results) if r is not False]
+    return kept if kept else cam_list
+
+
 class NvrAlertStreamListener:
     """Background daemon listening to Hikvision ISAPI alertStream for VMD/LineCrossing/Vehicle wakes."""
 

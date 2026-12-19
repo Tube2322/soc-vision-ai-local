@@ -15,6 +15,7 @@ import socket
 import importlib.util
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -31,6 +32,8 @@ from nvr_cameras import (
     DEFAULT_CAMERAS,
     NvrAlertStreamListener,
     PINNED_ENTRANCE_CAMS,
+    download_nvr_clip,
+    filter_cams_with_motion,
     load_camera_registry,
     search_nvr_motion_windows,
 )
@@ -179,12 +182,21 @@ def resolve_accelerated_yolo_model(model_path, data_dir, use_gpu=False):
 
 
 class MultiBackendOCR:
-    """Lazy OCR wrapper: prefers PaddleOCR(lang='th') if installed, else EasyOCR(['th', 'en'])."""
+    """Lazy OCR wrapper: prefers RapidOCR-ONNX, then PaddleOCR(lang='th'), else EasyOCR(['th', 'en'])."""
 
     def __init__(self, use_gpu=False):
         self.backend = "EasyOCR"
+        self._rapid = None
         self._paddle = None
         self._easy = None
+        if importlib.util.find_spec("rapidocr_onnxruntime") is not None:
+            try:
+                from rapidocr_onnxruntime import RapidOCR
+                self._rapid = RapidOCR()
+                self.backend = "RapidOCR-ONNX"
+                return
+            except Exception as ex:
+                print(f"[WARN] โหลด RapidOCR ไม่สำเร็จ สลับใช้ตัวสำรอง: {ex}", flush=True)
         if importlib.util.find_spec("paddleocr") is not None:
             try:
                 from paddleocr import PaddleOCR
@@ -198,6 +210,16 @@ class MultiBackendOCR:
         self.backend = "EasyOCR"
 
     def readtext(self, bgr_crop):
+        if self._rapid is not None:
+            raw, _ = self._rapid(bgr_crop)
+            out = []
+            for item in (raw or []):
+                try:
+                    bbox, text, score = item[0], item[1], item[2]
+                    out.append((bbox, str(text), float(score)))
+                except Exception:
+                    continue
+            return out
         if self._paddle is not None:
             raw = self._paddle.ocr(bgr_crop, cls=True) or []
             out = []
@@ -702,11 +724,38 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
     print(f"[START] {cam_label} · {cam['role']} -> {mode} (s{stream_code}, speed={speed_mode})", flush=True)
     send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, f"กำลังสแกนกล้อง {cam_label}", cam_id=cam["id"])
 
-    cap = open_video_capture(url)
-    if not cap.isOpened() and stream_code == 2:
-        stream_code = 1
-        url = build_rtsp_url(cfg, cam["ch"], mode, stream_code, start_dt, end_dt)
+    local_clip_path = ""
+    is_local_clip = False
+    cap = None
+    if mode == "playback" and start_dt and end_dt and 0 < (end_dt - start_dt).total_seconds() <= 360.0 and cfg.get("fast_http_download", True):
+        tmp_path = os.path.join(tempfile.gettempdir(), f"soc_clip_{cam['id']}_{os.getpid()}_{int(time.time() * 1000)}.mp4")
+        dl = download_nvr_clip(
+            cfg.get("nvr_ip", ""), cfg.get("nvr_user", "admin"), cfg.get("nvr_pass", ""),
+            cam["ch"], stream_code, start_dt, end_dt, tmp_path,
+        )
+        if dl:
+            try_cap = cv2.VideoCapture(dl)
+            if try_cap.isOpened():
+                cap = try_cap
+                local_clip_path = dl
+                is_local_clip = True
+                print(f"[FAST-CLIP] {cam_label} โหลดคลิป HTTP สำเร็จ → สแกนเต็มสปีด", flush=True)
+            else:
+                try:
+                    try_cap.release()
+                except Exception:
+                    pass
+                try:
+                    if os.path.exists(dl):
+                        os.remove(dl)
+                except Exception:
+                    pass
+    if cap is None:
         cap = open_video_capture(url)
+        if not cap.isOpened() and stream_code == 2:
+            stream_code = 1
+            url = build_rtsp_url(cfg, cam["ch"], mode, stream_code, start_dt, end_dt)
+            cap = open_video_capture(url)
     if not cap.isOpened():
         msg = f"เปิดกล้อง {cam_label} ไม่ได้ (เช็กรหัส NVR หรือช่วงเวลา)"
         print(f"[ERR] {msg}", flush=True)
@@ -759,6 +808,13 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
         if mode != "playback" or not start_dt or not end_dt:
             return False
         clamped = max(start_dt, min(end_dt - timedelta(seconds=3), target_dt))
+        if is_local_clip:
+            pos_ms = max(0.0, (clamped - start_dt).total_seconds() * 1000.0)
+            cap.set(cv2.CAP_PROP_POS_MSEC, pos_ms)
+            stream_start_dt = clamped
+            stream_frame_idx = 0
+            prev_sim_ts = clamped.timestamp()
+            return True
         new_url = build_rtsp_url(cfg, cam["ch"], "playback", stream_code, clamped, end_dt)
         new_cap = cv2.VideoCapture(new_url, cv2.CAP_FFMPEG)
         if not new_cap.isOpened():
@@ -1610,6 +1666,12 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                             break
 
     cap.release()
+    if local_clip_path:
+        try:
+            if os.path.exists(local_clip_path):
+                os.remove(local_clip_path)
+        except Exception:
+            pass
     if frames_read == 0:
         with status_lock:
             AGENT_STATE["cams_failed"] += 1
@@ -1830,17 +1892,21 @@ def main():
                     has_both_entrances = ({"FD-OD-5-8", "FD-OD-5-7"}.issubset({c["id"] for c in stage1}))
                     pair_confirmer = EntrancePairConfirmer(("FD-OD-5-8", "FD-OD-5-7"), max_gap_sec=45.0) if has_both_entrances else None
                     topo_w = INTEL_DB.get_outbound_weights(stage1[0]["id"]) if (INTEL_DB is not None and stage1) else None
-                    instant_ex = ThreadPoolExecutor(max_workers=2) if stage2 else None
+                    instant_ex = ThreadPoolExecutor(max_workers=1) if stage2 else None
                     instant_futs = []
                     dispatched_lock = threading.Lock()
-                    dispatched_ts = []
+                    dispatched_windows = []
 
                     def _on_confirmed_entry(conf_item):
                         if not stage2 or instant_ex is None:
                             return
                         e_ts = float(conf_item["entryTs"])
+                        w_end = min(end_dt.timestamp(), e_ts + 120.0)
                         with dispatched_lock:
-                            dispatched_ts.append(e_ts)
+                            if any(ws - 5.0 <= e_ts <= we for ws, we in dispatched_windows):
+                                return
+                            dispatched_windows.append((e_ts, w_end))
+
                         def _run_instant():
                             tmp_q = VehicleHuntQueue()
                             tmp_q.add_sighting(
@@ -1848,8 +1914,8 @@ def main():
                                 vehicle_key=conf_item.get("vehicleKey", ""), v_type=conf_item.get("vType", ""), v_color=conf_item.get("vColor", ""),
                             )
                             i_tasks = tmp_q.build_hunt_plan(
-                                stage2, e_ts, min(end_dt.timestamp(), e_ts + 180.0),
-                                lead_sec=0.0, follow_sec=180.0, target_plate=args.target_plate,
+                                stage2, e_ts, w_end,
+                                lead_sec=0.0, follow_sec=120.0, target_plate=args.target_plate,
                                 topology_weights=topo_w,
                             )
                             if not i_tasks:
@@ -1857,17 +1923,21 @@ def main():
                             itask = i_tasks[0]
                             t_ws = datetime.fromtimestamp(itask["winStartTs"])
                             t_we = datetime.fromtimestamp(itask["winEndTs"])
-                            i_workers = _effective_workers(args.workers, 10, len(itask["parkCams"]))
-                            i_msg = f"⚡ ไล่ตามทันที ({itask['plate']}) · {t_ws.strftime('%H:%M:%S')}–{t_we.strftime('%H:%M:%S')} ({i_workers} ตาคู่ขนานกับทางเข้า)"
+                            chase_cams = filter_cams_with_motion(
+                                cfg.get("nvr_ip", ""), cfg.get("nvr_user", "admin"), cfg.get("nvr_pass", ""),
+                                itask["parkCams"], t_ws, t_we,
+                            )[:12]
+                            i_workers = _effective_workers(args.workers, 6, len(chase_cams))
+                            i_msg = f"⚡ ไล่ตามทันที ({itask['plate']}) · {t_ws.strftime('%H:%M:%S')}–{t_we.strftime('%H:%M:%S')} ({i_workers} ตา จาก {len(chase_cams)}/{len(itask['parkCams'])} กล้อง)"
                             print(f"[INSTANT-HUNT] {i_msg}", flush=True)
                             send_heartbeat(
                                 cfg, "running", "playback", args.date, args.start, args.end, itask["entryCam"], i_msg,
                                 ai_reason=i_msg, ai_decision={"time": t_ws.strftime("%H:%M:%S"), "cam": itask["entryCam"], "camId": itask["entryCam"], "prevSpeed": 16, "speed": 1, "cars": 1, "persons": 0, "action": "hunt_jump", "reason": i_msg},
                             )
                             i_stop = threading.Event()
-                            i_clock = SyncClockController(itask["winStartTs"], itask["winEndTs"], slice_sec=180.0, max_skew_sec=5.0)
+                            i_clock = SyncClockController(itask["winStartTs"], itask["winEndTs"], slice_sec=120.0, max_skew_sec=5.0)
                             with ThreadPoolExecutor(max_workers=i_workers) as lex:
-                                lfuts = [lex.submit(process_camera, cam, cfg, resolved_model_path, reader, "playback", args.date, t_ws, t_we, out_dir, t_ws.strftime("%H:%M"), t_we.strftime("%H:%M"), 0, False, args.mission, args.target_plate, args.target_color, args.speed_mode, epoch_queue, itask, i_stop, i_clock, None) for cam in itask["parkCams"]]
+                                lfuts = [lex.submit(process_camera, cam, cfg, resolved_model_path, reader, "playback", args.date, t_ws, t_we, out_dir, t_ws.strftime("%H:%M"), t_we.strftime("%H:%M"), 0, False, args.mission, args.target_plate, args.target_color, args.speed_mode, epoch_queue, itask, i_stop, i_clock, None) for cam in chase_cams]
                                 for lf in lfuts:
                                     lf.result()
                         with dispatched_lock:
@@ -1888,13 +1958,13 @@ def main():
                     # Hunt any remaining vehicles in this slice that were NOT already dispatched by instant chase
                     if stage2:
                         raw_tasks = epoch_queue.build_hunt_plan(
-                            stage2, sl_s, min(end_dt.timestamp(), sl_e + 180.0),
-                            lead_sec=0.0, follow_sec=180.0, target_plate=args.target_plate,
+                            stage2, sl_s, min(end_dt.timestamp(), sl_e + 120.0),
+                            lead_sec=0.0, follow_sec=120.0, target_plate=args.target_plate,
                             topology_weights=topo_w,
                         )
                         for t_item in raw_tasks:
                             hunt_queue.add_sighting(t_item["plate"], t_item["entryCam"], t_item["entryTs"], vehicle_key=t_item["vehicleKey"])
-                        pending_tasks = [t for t in raw_tasks if not any(abs(t["entryTs"] - dt) <= 5.0 for dt in dispatched_ts)]
+                        pending_tasks = [t for t in raw_tasks if not any(ws - 5.0 <= t["entryTs"] <= we for ws, we in dispatched_windows)]
                         convoy_tasks = merge_convoy_hunt_tasks(pending_tasks)
                         for task in convoy_tasks:
                             targets = task.get("targets") or [task]
@@ -1907,17 +1977,21 @@ def main():
                             act = "hunt_rewind" if task["needsRewind"] else "hunt_jump"
                             prefix = "⏪ ย้อนเวลา" if task["needsRewind"] else "🎯 เจาะเวลา"
                             convoy_lbl = f" ({len(targets)} คันพร้อมกัน)" if len(targets) > 1 else ""
-                            h_workers = _effective_workers(args.workers, 10, len(task["parkCams"]))
-                            h_msg = f"{prefix} ไล่จับชุดที่ {task['index']}/{task['total']}{convoy_lbl} ({task['plate']}) · {t_ws.strftime('%H:%M:%S')}–{t_we.strftime('%H:%M:%S')} ({h_workers} ตา จาก {len(task['parkCams'])} กล้อง)"
+                            chase_cams = filter_cams_with_motion(
+                                cfg.get("nvr_ip", ""), cfg.get("nvr_user", "admin"), cfg.get("nvr_pass", ""),
+                                task["parkCams"], t_ws, t_we,
+                            )
+                            h_workers = _effective_workers(args.workers, 8, len(chase_cams))
+                            h_msg = f"{prefix} ไล่จับชุดที่ {task['index']}/{task['total']}{convoy_lbl} ({task['plate']}) · {t_ws.strftime('%H:%M:%S')}–{t_we.strftime('%H:%M:%S')} ({h_workers} ตา จาก {len(chase_cams)}/{len(task['parkCams'])} กล้อง)"
                             print(f"[HUNT] {h_msg}", flush=True)
                             send_heartbeat(
                                 cfg, "running", "playback", args.date, args.start, args.end, task["entryCam"], h_msg,
                                 ai_reason=h_msg, ai_decision={"time": t_ws.strftime("%H:%M:%S"), "cam": task["entryCam"], "camId": task["entryCam"], "prevSpeed": 16, "speed": 1, "cars": len(targets), "persons": 0, "action": act, "reason": h_msg},
                             )
                             stop_evt = threading.Event()
-                            park_clock = SyncClockController(task["winStartTs"], task["winEndTs"], slice_sec=180.0, max_skew_sec=5.0)
+                            park_clock = SyncClockController(task["winStartTs"], task["winEndTs"], slice_sec=120.0, max_skew_sec=5.0)
                             with ThreadPoolExecutor(max_workers=h_workers) as ex:
-                                futs = [ex.submit(process_camera, cam, cfg, resolved_model_path, reader, "playback", args.date, t_ws, t_we, out_dir, t_ws.strftime("%H:%M"), t_we.strftime("%H:%M"), 0, False, args.mission, args.target_plate, args.target_color, args.speed_mode, epoch_queue, task, stop_evt, park_clock, None) for cam in task["parkCams"]]
+                                futs = [ex.submit(process_camera, cam, cfg, resolved_model_path, reader, "playback", args.date, t_ws, t_we, out_dir, t_ws.strftime("%H:%M"), t_we.strftime("%H:%M"), 0, False, args.mission, args.target_plate, args.target_color, args.speed_mode, epoch_queue, task, stop_evt, park_clock, None) for cam in chase_cams]
                                 for f in futs:
                                     f.result()
                             cur_items = {x["id"]: x for x in epoch_queue.get_summary()["items"]}
