@@ -287,6 +287,26 @@ class ThaiPlateLocator:
         return None, None, ""
 
 # 18 NVR6 cameras grouped into logical parking zones
+HOSPITAL_ROUTE_SEQUENCE = (
+    # 1) Entrance
+    "FD-OD-5-8", "FD-OD-5-7",
+    # 2) Ramp Up (continuous angles on the same slope)
+    "FD-OD-4-6", "FD-OD-4-5", "FD-OD-4-4", "FD-OD-4-3", "FD-OD-4-2",
+    # 3) Upper Ramp -> Parking Turn-In
+    "FD-OD-3-2", "FD-OD-1-1",
+    # 4) Inbound Parking Aisle (same aisle, different angles)
+    "FD-OD-2-7", "FD-OD-2-6", "FD-OD-2-5", "FD-OD-2-4", "FD-OD-2-3",
+    # 5) U-turn Corner to Outbound Side
+    "FD-OD-2-2", "FD-OD-2-1",
+    # 6) Outbound Parking Zone
+    "FD-OD-1-8", "FD-OD-1-7", "FD-OD-1-6", "FD-OD-1-5", "FD-OD-1-4", "FD-OD-1-3",
+    # 7) Ramp Down & Back-of-Building Roadside Parking
+    "FD-OD-5-1", "FD-OD-5-2", "FD-OD-5-5", "FD-OD-5-6",
+    # 8) Exit Loop (passes FD-OD-5-7 again, then exits FD-OD-6-2)
+    "FD-OD-5-3", "FD-OD-6-2",
+)
+HOSPITAL_ROUTE_RANK = {cid: i for i, cid in enumerate(HOSPITAL_ROUTE_SEQUENCE)}
+
 CAMERA_ZONE_MAP = {
     "FD-OD-1-1": "Z1",
     "FD-OD-1-3": "Z1", "FD-OD-1-4": "Z1", "FD-OD-1-5": "Z1",
@@ -294,19 +314,29 @@ CAMERA_ZONE_MAP = {
     "FD-OD-2-1": "Z2", "FD-OD-2-2": "Z2",
     "FD-OD-2-3": "Z2", "FD-OD-2-4": "Z2", "FD-OD-2-5": "Z2",
     "FD-OD-2-6": "Z2", "FD-OD-2-7": "Z2", "FD-OD-2-8": "Z2",
-    "FD-OD-5-2": "Z5", "FD-OD-5-5": "Z5", "FD-OD-5-6": "Z5", "FD-OD-5-7": "Z5", "FD-OD-5-8": "Z5",
+    "FD-OD-3-2": "Z3",
+    "FD-OD-4-2": "Z4", "FD-OD-4-3": "Z4", "FD-OD-4-4": "Z4", "FD-OD-4-5": "Z4", "FD-OD-4-6": "Z4",
+    "FD-OD-5-1": "Z5", "FD-OD-5-2": "Z5", "FD-OD-5-3": "Z5",
+    "FD-OD-5-5": "Z5", "FD-OD-5-6": "Z5", "FD-OD-5-7": "Z5", "FD-OD-5-8": "Z5",
+    "FD-OD-6-2": "Z6",
 }
 
 CAMERA_GRAPH = {
-    "Z1": {"Z1", "Z2"},
+    "Z1": {"Z1", "Z2", "Z3"},
     "Z2": {"Z2", "Z1", "Z5"},
-    "Z5": {"Z5", "Z2"},
+    "Z3": {"Z3", "Z4", "Z1"},
+    "Z4": {"Z4", "Z5", "Z3"},
+    "Z5": {"Z5", "Z4", "Z2", "Z6"},
+    "Z6": {"Z6", "Z5"},
 }
 
 ZONE_PARK_CAMS = {
-    "Z1": ["FD-OD-1-3", "FD-OD-1-4", "FD-OD-1-5", "FD-OD-1-6", "FD-OD-1-7", "FD-OD-1-8"],
-    "Z2": ["FD-OD-2-3", "FD-OD-2-4", "FD-OD-2-5", "FD-OD-2-6", "FD-OD-2-7", "FD-OD-2-8"],
-    "Z5": ["FD-OD-5-2", "FD-OD-5-5", "FD-OD-5-6"],
+    "Z1": ["FD-OD-1-8", "FD-OD-1-7", "FD-OD-1-6", "FD-OD-1-5", "FD-OD-1-4", "FD-OD-1-3"],
+    "Z2": ["FD-OD-2-7", "FD-OD-2-6", "FD-OD-2-5", "FD-OD-2-4", "FD-OD-2-3", "FD-OD-2-2", "FD-OD-2-1", "FD-OD-2-8"],
+    "Z3": ["FD-OD-3-2"],
+    "Z4": ["FD-OD-4-6", "FD-OD-4-5", "FD-OD-4-4", "FD-OD-4-3", "FD-OD-4-2"],
+    "Z5": ["FD-OD-5-1", "FD-OD-5-2", "FD-OD-5-5", "FD-OD-5-6", "FD-OD-5-3"],
+    "Z6": ["FD-OD-6-2"],
 }
 
 
@@ -1309,7 +1339,9 @@ class VehicleHuntQueue:
             if cid in topo:
                 cnt, avg_s = topo[cid]
                 return (0, float(avg_s), -int(cnt), int(c.get("ch", 0)))
-            return (1, float(role_rank.get(c.get("role", "hybrid"), 2)), 0, int(c.get("ch", 0)))
+            if cid in HOSPITAL_ROUTE_RANK:
+                return (1, float(HOSPITAL_ROUTE_RANK[cid]), 0, int(c.get("ch", 0)))
+            return (2, float(role_rank.get(c.get("role", "hybrid"), 2)), 0, int(c.get("ch", 0)))
 
         for idx, it in enumerate(candidates, start=1):
             zone = it["zone"]
@@ -1512,9 +1544,17 @@ class EntrancePairConfirmer:
                 for o in self._sightings.get(pcam, []):
                     if o["used"]:
                         continue
-                    gap = abs(ts_f - o["ts"])
-                    if gap > self.max_gap_sec:
-                        continue
+                    # Enforce directional entry order (FD-OD-5-8 -> FD-OD-5-7) so exiting cars
+                    # passing FD-OD-5-7 (5-3 -> 5-7 -> 6-2) don't pair backwards with a later entry.
+                    if len(self.required) == 2:
+                        delta = (ts_f - o["ts"]) if cid == self.required[1] else (o["ts"] - ts_f)
+                        if delta < -3.0 or delta > self.max_gap_sec:
+                            continue
+                        gap = abs(delta)
+                    else:
+                        gap = abs(ts_f - o["ts"])
+                        if gap > self.max_gap_sec:
+                            continue
                     score = (self.max_gap_sec - gap)
                     if item["vehicleKey"] and o["vehicleKey"] and item["vehicleKey"] == o["vehicleKey"]:
                         score += 100.0

@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.1.6-local")
+        self.assertEqual(cn["version"], "2.1.7-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -934,7 +934,7 @@ class TestVehicleHuntQueue(unittest.TestCase):
         # Task 1 (Car 1): tight 185s window on Z2 park cams only (not Z1!)
         self.assertEqual(tasks[0]["plate"], "ฉจ 8794")
         self.assertFalse(tasks[0]["needsRewind"])
-        self.assertEqual([c["id"] for c in tasks[0]["parkCams"]], ["FD-OD-2-4", "FD-OD-2-5"])
+        self.assertEqual([c["id"] for c in tasks[0]["parkCams"]], ["FD-OD-2-5", "FD-OD-2-4"])
         self.assertAlmostEqual(tasks[0]["winEndTs"] - tasks[0]["winStartTs"], 185.0, places=1)
 
         # Task 2 (Car 2, 4s after Car 1): overlapping window -> MUST flag needsRewind=True
@@ -2490,6 +2490,46 @@ class TestBrainSyncAndVault(unittest.TestCase):
             saved_car_jpgs = [f for f in os.listdir(td) if f.endswith("_car.jpg")]
         self.assertEqual(saved_car_jpgs, [])
         self.assertTrue(all(not c.get("car_b64") and not c.get("car_path") for c in mesh_calls))
+
+    def test_v217_hospital_route_order_and_directional_entry(self):
+        from soc_vision_reid import EntrancePairConfirmer, VehicleHuntQueue, cameras_connected
+
+        # Graph adjacency matches real hospital route
+        self.assertEqual(cameras_connected("FD-OD-4-6", "FD-OD-3-2"), 0.65)
+        self.assertEqual(cameras_connected("FD-OD-3-2", "FD-OD-1-1"), 0.65)
+        self.assertEqual(cameras_connected("FD-OD-5-3", "FD-OD-6-2"), 0.65)
+
+        # Stage 2 chase follows exact physical driving route
+        hq = VehicleHuntQueue()
+        hq.add_sighting("", "FD-OD-5-8", 1000.0)
+        shuffled = [
+            {"id": "FD-OD-6-2", "ch": 35, "role": "hybrid", "zone": "Z6"},
+            {"id": "FD-OD-1-8", "ch": 8, "role": "park", "zone": "Z1"},
+            {"id": "FD-OD-2-3", "ch": 12, "role": "park", "zone": "Z2"},
+            {"id": "FD-OD-5-3", "ch": 28, "role": "park", "zone": "Z5"},
+            {"id": "FD-OD-4-2", "ch": 21, "role": "hybrid", "zone": "Z4"},
+            {"id": "FD-OD-1-1", "ch": 1, "role": "plate", "zone": "Z1"},
+            {"id": "FD-OD-5-6", "ch": 31, "role": "hybrid", "zone": "Z5"},
+            {"id": "FD-OD-2-7", "ch": 16, "role": "park", "zone": "Z2"},
+            {"id": "FD-OD-4-6", "ch": 25, "role": "park", "zone": "Z4"},
+            {"id": "FD-OD-5-1", "ch": 26, "role": "hybrid", "zone": "Z5"},
+            {"id": "FD-OD-3-2", "ch": 19, "role": "park", "zone": "Z3"},
+            {"id": "FD-OD-2-1", "ch": 10, "role": "plate", "zone": "Z2"},
+        ]
+        plan = hq.build_hunt_plan(shuffled, 990.0, 1300.0)
+        ordered = [c["id"] for c in plan[0]["parkCams"]]
+        self.assertEqual(ordered, [
+            "FD-OD-4-6", "FD-OD-4-2", "FD-OD-3-2", "FD-OD-1-1",
+            "FD-OD-2-7", "FD-OD-2-3", "FD-OD-2-1", "FD-OD-1-8",
+            "FD-OD-5-1", "FD-OD-5-6", "FD-OD-5-3", "FD-OD-6-2",
+        ])
+
+        # Directional entry: reverse order (FD-OD-5-7 exit pass before FD-OD-5-8) must NOT confirm
+        pc = EntrancePairConfirmer(("FD-OD-5-8", "FD-OD-5-7"), max_gap_sec=45.0)
+        self.assertIsNone(pc.record("FD-OD-5-7", 1000.0))
+        self.assertIsNone(pc.record("FD-OD-5-8", 1015.0))
+        # Forward order (FD-OD-5-8 then FD-OD-5-7 within 45s) confirms entry
+        self.assertIsNotNone(pc.record("FD-OD-5-7", 1028.0))
 
 
 if __name__ == "__main__":
