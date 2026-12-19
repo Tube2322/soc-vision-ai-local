@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "1.8.5-local")
+        self.assertEqual(cn["version"], "1.9.0-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -1602,6 +1602,69 @@ class TestNvrCameraDiscoveryAndAngle(unittest.TestCase):
 
         self.assertEqual(CAMERA_ZONE_MAP.get("FD-OD-5-8"), "Z5")
         self.assertEqual(cameras_connected("FD-OD-5-8", "FD-OD-1-3"), 0.80)
+
+    def test_main_entrance_all_zone_hunt_convoy_merge_and_role_learner(self):
+        from nvr_cameras import CameraRoleLearner, load_camera_registry, save_camera_registry
+        from server import normalize_command
+        from soc_vision_reid import VehicleHuntQueue, merge_convoy_hunt_tasks
+
+        # 1. Server defaults to 10 workers and clamps to 12
+        self.assertEqual(normalize_command({})["workers"], 10)
+        self.assertEqual(normalize_command({"workers": 20})["workers"], 12)
+
+        # 2. FD-OD-5-8 hunt plan spans ALL zones and merges overlapping multi-car convoys
+        q = VehicleHuntQueue()
+        q.add_sighting("1กก1111", "FD-OD-5-8", 1000.0)
+        q.add_sighting("2ขข2222", "FD-OD-5-8", 1040.0)
+        q.add_sighting("3คค3333", "FD-OD-5-8", 1400.0)
+        s2_cams = [
+            {"id": "FD-OD-1-3", "ch": 3, "role": "park", "zone": "Z1"},
+            {"id": "FD-OD-3-1", "ch": 18, "role": "park", "zone": "Z3"},
+            {"id": "FD-OD-6-1", "ch": 34, "role": "hybrid", "zone": "Z6"},
+        ]
+        raw_tasks = q.build_hunt_plan(s2_cams, 900.0, 1700.0, lead_sec=0.0, follow_sec=180.0)
+        self.assertEqual(len(raw_tasks), 3)
+        self.assertEqual({c["id"] for c in raw_tasks[0]["parkCams"]}, {"FD-OD-1-3", "FD-OD-3-1", "FD-OD-6-1"})
+        merged = merge_convoy_hunt_tasks(raw_tasks)
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(len(merged[0]["targets"]), 2)
+        self.assertIn("1กก1111", merged[0]["plate"])
+        self.assertIn("2ขข2222", merged[0]["plate"])
+        self.assertEqual(len(merged[1]["targets"]), 1)
+
+        # 3. CameraRoleLearner updates uncategorized cameras, never overwrites known_entrance
+        with tempfile.TemporaryDirectory() as td:
+            save_camera_registry(td, [
+                {"id": "FD-OD-5-8", "ch": 33, "role": "plate", "roleSource": "known_entrance", "enabled": True},
+                {"id": "FD-OD-4-1", "ch": 20, "role": "hybrid", "roleSource": "discovered", "enabled": True},
+                {"id": "FD-OD-6-2", "ch": 35, "role": "hybrid", "roleSource": "discovered", "enabled": True},
+                {"id": "FD-OD-3-3", "ch": 36, "role": "hybrid", "roleSource": "discovered", "enabled": True},
+            ])
+            learner = CameraRoleLearner()
+            # Try to misclassify FD-OD-5-8 as park -> must stay known_entrance plate
+            learner.record("FD-OD-5-8", cars=5, parked_events=2)
+            learner.record("FD-OD-5-8", cars=5, parked_events=2)
+            # FD-OD-4-1 sees parked driver exits -> park
+            learner.record("FD-OD-4-1", cars=2, parked_events=1, persons=1)
+            learner.record("FD-OD-4-1", cars=1, persons=1)
+            # FD-OD-6-2 sees close plates only -> plate
+            learner.record("FD-OD-6-2", cars=1, plate_hits=1, max_car_w_ratio=0.22)
+            learner.record("FD-OD-6-2", cars=1, plate_hits=1, max_car_w_ratio=0.20)
+            # FD-OD-3-3 sees people only -> person
+            learner.record("FD-OD-3-3", persons=1)
+            learner.record("FD-OD-3-3", persons=2)
+
+            changed = learner.apply_to_registry(td)
+            self.assertEqual(changed, 3)
+            by_id = {c["id"]: c for c in load_camera_registry(td)}
+            self.assertEqual(by_id["FD-OD-5-8"]["role"], "plate")
+            self.assertEqual(by_id["FD-OD-5-8"]["roleSource"], "known_entrance")
+            self.assertEqual(by_id["FD-OD-4-1"]["role"], "park")
+            self.assertEqual(by_id["FD-OD-4-1"]["roleSource"], "auto_learned")
+            self.assertEqual(by_id["FD-OD-6-2"]["role"], "plate")
+            self.assertEqual(by_id["FD-OD-6-2"]["roleSource"], "auto_learned")
+            self.assertEqual(by_id["FD-OD-3-3"]["role"], "person")
+            self.assertEqual(by_id["FD-OD-3-3"]["roleSource"], "auto_learned")
 
 
 class TestIntelligenceAndPersonRelay(unittest.TestCase):

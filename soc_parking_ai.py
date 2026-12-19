@@ -26,7 +26,7 @@ import requests
 import torch
 from ultralytics import YOLO
 
-from nvr_cameras import DEFAULT_CAMERAS, load_camera_registry
+from nvr_cameras import CameraRoleLearner, DEFAULT_CAMERAS, PINNED_ENTRANCE_CAMS, load_camera_registry
 from soc_intelligence import IntelligenceDB, MotionGate, PersonReIDEmbedder, PersonRelayMesh
 from soc_vision_reid import (
     AdaptiveSpeedController,
@@ -43,6 +43,7 @@ from soc_vision_reid import (
     extract_brand_model_from_ocr,
     extract_outfit_thai,
     format_vehicle_label,
+    merge_convoy_hunt_tasks,
     preflight_nvr_rtsp,
     register_dynamic_cameras,
     sort_ocr_lines_thai,
@@ -143,7 +144,17 @@ INTEL_DB = None
 PERSON_MESH = None
 PERSON_EMBEDDER = None
 MOTION_GATE = None
+ROLE_LEARNER = None
 CPU_GUARD = CpuLoadGuard()
+
+
+def _effective_workers(requested, cap, n_cams):
+    """Scale concurrent camera eyes up to 10, throttling automatically if CPU >= 85%."""
+    req = max(1, int(requested or 10))
+    cpu_pct = CPU_GUARD.sample_cpu() if hasattr(CPU_GUARD, "sample_cpu") else 0.0
+    if cpu_pct >= 85.0:
+        req = max(4, req // 2)
+    return max(1, min(req, int(cap), max(1, int(n_cams))))
 AGENT_STATE = {
     "done_cams": 0,
     "total_cams": len(CAMERAS),
@@ -769,6 +780,10 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
             with status_lock:
                 AGENT_STATE["parked_ignored"] += int(_parked_ignored)
         cars = [(tid, box) for tid, box, _ in car_tracks]
+        if ROLE_LEARNER is not None and (cars or persons):
+            fw_obs = max(1.0, float(frame.shape[1])) if hasattr(frame, "shape") else 1280.0
+            max_cw = max((max(0.0, float(b[2]) - float(b[0])) / fw_obs for _, b in cars), default=0.0)
+            ROLE_LEARNER.record(cam["id"], cars=len(cars), persons=len(persons), max_car_w_ratio=max_cw)
 
         # Synchronize Master Clock across all active eyes + AI Adaptive Speed decision
         if mode == "playback":
@@ -1010,6 +1025,8 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                 })
 
                 if should_ocr and plate:
+                    if ROLE_LEARNER is not None:
+                        ROLE_LEARNER.record(cam["id"], cars=1, plate_hits=1)
                     with plate_pool_lock:
                         recent_plates.append({"ts": sim_ts, "plate": plate, "conf": conf, "cam": cam["id"], "car_b64": car_b64, "car_path": car_path, "v_type": v_type, "v_color": v_color})
                         if len(recent_plates) > 3000:
@@ -1205,18 +1222,29 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                         car_labels_by_tid=car_labels_by_tid, exit_links=[(box, exiting_pbox)],
                         cam_id=cam["id"], current_speed=obs["speed"], speed_mode=speed_ctrl.mode,
                     )
+                    if ROLE_LEARNER is not None:
+                        ROLE_LEARNER.record(cam["id"], parked_events=1, persons=1)
                     print(f"[{dt_obj.strftime('%H:%M:%S')}] ✓ {cam['id']} ยืนยันคนลงจากรถ ({exit_proof}) ทะเบียน='{ev['plate']}' {driver_match} {'(ขึ้นเว็บแล้ว)' if pushed else '(เซฟในเครื่องแล้ว)'}", flush=True)
                     if hunt_queue is not None and hunt_task is not None:
                         ev_pnorm = _norm_plate(ev["plate"])
-                        matches_hunt = (
-                            (not hunt_task.get("plateNorm"))
-                            or (ev_pnorm and (hunt_task["plateNorm"] in ev_pnorm or ev_pnorm in hunt_task["plateNorm"]))
-                            or (hunt_task.get("vehicleKey") and st.get("vehicle_key") == hunt_task["vehicleKey"])
-                        )
-                        if matches_hunt:
-                            hunt_queue.mark_status(hunt_task["id"], "captured", cam["id"])
-                            with status_lock:
-                                AGENT_STATE["hunt_queue"] = hunt_queue.get_summary(hunt_task["id"])
+                        targets = hunt_task.get("targets") or [hunt_task]
+                        captured_map = hunt_task.setdefault("_captured_ids", set())
+                        matched_any = False
+                        for tgt in targets:
+                            if tgt["id"] in captured_map:
+                                continue
+                            matches_hunt = (
+                                (not tgt.get("plateNorm"))
+                                or (ev_pnorm and (tgt["plateNorm"] in ev_pnorm or ev_pnorm in tgt["plateNorm"]))
+                                or (tgt.get("vehicleKey") and st.get("vehicle_key") == tgt["vehicleKey"])
+                            )
+                            if matches_hunt:
+                                captured_map.add(tgt["id"])
+                                hunt_queue.mark_status(tgt["id"], "captured", cam["id"])
+                                matched_any = True
+                                with status_lock:
+                                    AGENT_STATE["hunt_queue"] = hunt_queue.get_summary(tgt["id"])
+                        if matched_any and len(captured_map) >= len(targets):
                             if stop_event is not None:
                                 stop_event.set()
                             break
@@ -1251,7 +1279,7 @@ def main():
     ap.add_argument("--date", default=datetime.now().strftime("%Y-%m-%d"), help="YYYY-MM-DD (ค.ศ.)")
     ap.add_argument("--start", default="06:00", help="HH:MM")
     ap.add_argument("--end", default="08:00", help="HH:MM")
-    ap.add_argument("--workers", type=int, default=4, help="จำนวนกล้องที่สแกนพร้อมกันในโหมดย้อนหลัง")
+    ap.add_argument("--workers", type=int, default=10, help="จำนวนกล้องที่สแกนพร้อมกันในโหมดย้อนหลัง")
     ap.add_argument("--cameras", default="", help="รายการรหัสกล้องคั่นด้วยคอมมา เช่น FD-OD-2-7,FD-OD-1-1 (ว่าง = ครบ 18 กล้อง)")
     ap.add_argument("--cmd-id", default="", help="รหัสคำสั่งจากหน้าเว็บ (สำหรับยืนยันรับคำสั่ง)")
     ap.add_argument("--duration-min", type=int, default=0, help="ระยะเวลาดูสดเป็นนาที (0 = ต่อเนื่องจนกว่าจะหยุด)")
@@ -1374,7 +1402,7 @@ def main():
         send_heartbeat(cfg, "done", "test", args.date, "", "", cam_label, msg, preview_img=preview_b64, preview_cam=cam_label, preview_at=int(now_ts * 1000), cam_id=cam["id"])
         return
 
-    global MESH, DEDUP_MEM, PLATE_LOCATOR
+    global MESH, DEDUP_MEM, PLATE_LOCATOR, ROLE_LEARNER
     model_path = cfg.get("yolo_model", "yolo11n.pt")
     models_dir = os.path.join(data_dir, "models")
     resolved_model_path, yolo_backend = resolve_accelerated_yolo_model(model_path, data_dir, use_gpu=use_gpu)
@@ -1387,6 +1415,7 @@ def main():
     PERSON_EMBEDDER = PersonReIDEmbedder()
     PERSON_MESH = PersonRelayMesh(INTEL_DB)
     MOTION_GATE = MotionGate()
+    ROLE_LEARNER = CameraRoleLearner()
     engine_label = f"{yolo_backend} · {PLATE_LOCATOR.backend} · {reader.backend} · {MESH.embedder.backend}"
     with status_lock:
         AGENT_STATE["device"] = engine_label
@@ -1402,8 +1431,14 @@ def main():
         audit_tracker = VerificationAuditTracker()
 
         if args.mission == "plate_person":
-            stage1 = [c for c in selected_cams if c["role"] in ("plate", "hybrid")]
-            stage2 = [c for c in selected_cams if c["role"] == "park"]
+            pinned_entrances = [c for c in selected_cams if c["id"] in PINNED_ENTRANCE_CAMS]
+            if pinned_entrances:
+                pinned_ids = {p["id"] for p in pinned_entrances}
+                stage1 = pinned_entrances
+                stage2 = [c for c in selected_cams if c["id"] not in pinned_ids]
+            else:
+                stage1 = [c for c in selected_cams if c["role"] in ("plate", "hybrid")]
+                stage2 = [c for c in selected_cams if c["role"] == "park"]
             if not stage1 and not stage2:
                 stage1 = list(selected_cams)
             hunt_queue = VehicleHuntQueue()
@@ -1415,49 +1450,55 @@ def main():
                     epoch_queue = VehicleHuntQueue()
                     with status_lock:
                         AGENT_STATE["master_clock"] = sl_s_dt.strftime("%H:%M:%S")
-                    s_msg = f"🕐 ช่วงเวลาที่ {s_idx}/{total_slices} ({sl_s_dt.strftime('%H:%M')}–{sl_e_dt.strftime('%H:%M')}) · ดักรถเข้าทาง {len(stage1)} กล้องหลัก (ป้าย+ผสม) · พร้อมส่งต่อ {len(stage2)} กล้องลานจอดทันทีเมื่อมีรถขับเข้า (เดินหน้าตามช่วงเวลาเท่านั้น)"
+                    s_msg = f"🕐 ช่วงเวลาที่ {s_idx}/{total_slices} ({sl_s_dt.strftime('%H:%M')}–{sl_e_dt.strftime('%H:%M')}) · ดักรถเข้าทาง {len(stage1)} กล้องหลัก (กรอไว) · พร้อมส่งต่อ {len(stage2)} กล้อง (สูงสุด 10 ตาพร้อมกัน)"
                     print(f"[SYNC] {s_msg}", flush=True)
                     send_heartbeat(cfg, "running", "playback", args.date, args.start, args.end, "", s_msg, ai_reason=s_msg)
 
-                    workers = max(1, min(args.workers, 6, len(stage1)))
+                    workers = _effective_workers(args.workers, 10, len(stage1))
                     with ThreadPoolExecutor(max_workers=workers) as ex:
                         futs = [ex.submit(process_camera, cam, cfg, YOLO(resolved_model_path, task="detect"), reader, "playback", args.date, sl_s_dt, sl_e_dt, out_dir, sl_s_dt.strftime("%H:%M"), sl_e_dt.strftime("%H:%M"), 0, False, args.mission, args.target_plate, args.target_color, args.speed_mode, epoch_queue, None, None, sync_clock, audit_tracker) for cam in stage1]
                         for f in futs:
                             f.result()
 
-                    # Immediately hunt any vehicles seen in this synchronized 5-minute epoch strictly forward from entryTs
+                    # Immediately hunt any vehicles seen in this synchronized 5-minute epoch (merging overlapping convoys)
                     if stage2:
-                        epoch_tasks = epoch_queue.build_hunt_plan(
+                        raw_tasks = epoch_queue.build_hunt_plan(
                             stage2, sl_s, min(end_dt.timestamp(), sl_e + 180.0),
                             lead_sec=0.0, follow_sec=180.0, target_plate=args.target_plate,
                         )
-                        for t_item in epoch_tasks:
+                        for t_item in raw_tasks:
                             hunt_queue.add_sighting(t_item["plate"], t_item["entryCam"], t_item["entryTs"], vehicle_key=t_item["vehicleKey"])
-                        for task in epoch_tasks:
-                            epoch_queue.mark_status(task["id"], "hunting")
+                        convoy_tasks = merge_convoy_hunt_tasks(raw_tasks)
+                        for task in convoy_tasks:
+                            targets = task.get("targets") or [task]
+                            for tgt in targets:
+                                epoch_queue.mark_status(tgt["id"], "hunting")
                             with status_lock:
-                                AGENT_STATE["hunt_queue"] = epoch_queue.get_summary(task["id"])
+                                AGENT_STATE["hunt_queue"] = epoch_queue.get_summary(targets[0]["id"])
                             t_ws = datetime.fromtimestamp(task["winStartTs"])
                             t_we = datetime.fromtimestamp(task["winEndTs"])
                             act = "hunt_rewind" if task["needsRewind"] else "hunt_jump"
                             prefix = "⏪ ย้อนเวลา" if task["needsRewind"] else "🎯 เจาะเวลา"
-                            h_msg = f"{prefix} ไล่จับคันที่ {task['index']}/{task['total']} ({task['plate']}) · {t_ws.strftime('%H:%M:%S')}–{t_we.strftime('%H:%M:%S')} ({len(task['parkCams'])} ตาลานจอดพร้อมกัน)"
+                            convoy_lbl = f" ({len(targets)} คันพร้อมกัน)" if len(targets) > 1 else ""
+                            h_workers = _effective_workers(args.workers, 10, len(task["parkCams"]))
+                            h_msg = f"{prefix} ไล่จับชุดที่ {task['index']}/{task['total']}{convoy_lbl} ({task['plate']}) · {t_ws.strftime('%H:%M:%S')}–{t_we.strftime('%H:%M:%S')} ({h_workers} ตา จาก {len(task['parkCams'])} กล้อง)"
                             print(f"[HUNT] {h_msg}", flush=True)
                             send_heartbeat(
                                 cfg, "running", "playback", args.date, args.start, args.end, task["entryCam"], h_msg,
-                                ai_reason=h_msg, ai_decision={"time": t_ws.strftime("%H:%M:%S"), "cam": task["entryCam"], "camId": task["entryCam"], "prevSpeed": 16, "speed": 1, "cars": 1, "persons": 0, "action": act, "reason": h_msg},
+                                ai_reason=h_msg, ai_decision={"time": t_ws.strftime("%H:%M:%S"), "cam": task["entryCam"], "camId": task["entryCam"], "prevSpeed": 16, "speed": 1, "cars": len(targets), "persons": 0, "action": act, "reason": h_msg},
                             )
                             stop_evt = threading.Event()
                             park_clock = SyncClockController(task["winStartTs"], task["winEndTs"], slice_sec=180.0, max_skew_sec=5.0)
-                            h_workers = max(1, min(args.workers, 4, len(task["parkCams"])))
                             with ThreadPoolExecutor(max_workers=h_workers) as ex:
                                 futs = [ex.submit(process_camera, cam, cfg, YOLO(resolved_model_path, task="detect"), reader, "playback", args.date, t_ws, t_we, out_dir, t_ws.strftime("%H:%M"), t_we.strftime("%H:%M"), 0, False, args.mission, args.target_plate, args.target_color, args.speed_mode, epoch_queue, task, stop_evt, park_clock, None) for cam in task["parkCams"]]
                                 for f in futs:
                                     f.result()
-                            cur_it = next((x for x in epoch_queue.get_summary()["items"] if x["id"] == task["id"]), None)
-                            if cur_it and cur_it["status"] == "hunting":
-                                epoch_queue.mark_status(task["id"], "missed")
-                                audit_tracker.record_missed_hunt(task)
+                            cur_items = {x["id"]: x for x in epoch_queue.get_summary()["items"]}
+                            for tgt in targets:
+                                cur_it = cur_items.get(tgt["id"])
+                                if cur_it and cur_it["status"] == "hunting":
+                                    epoch_queue.mark_status(tgt["id"], "missed")
+                                    audit_tracker.record_missed_hunt(tgt)
                             with status_lock:
                                 AGENT_STATE["hunt_queue"] = epoch_queue.get_summary()
 
@@ -1468,7 +1509,7 @@ def main():
                     sl_s_dt = datetime.fromtimestamp(sl_s)
                     sl_e_dt = datetime.fromtimestamp(sl_e)
                     sync_clock.reset_slice(sl_s)
-                    workers = max(1, min(args.workers, 6, len(stage2)))
+                    workers = _effective_workers(args.workers, 10, len(stage2))
                     with ThreadPoolExecutor(max_workers=workers) as ex:
                         futs = [ex.submit(process_camera, cam, cfg, YOLO(resolved_model_path, task="detect"), reader, "playback", args.date, sl_s_dt, sl_e_dt, out_dir, sl_s_dt.strftime("%H:%M"), sl_e_dt.strftime("%H:%M"), 0, False, args.mission, args.target_plate, args.target_color, args.speed_mode, None, None, None, sync_clock, audit_tracker) for cam in stage2]
                         for f in futs:
@@ -1488,7 +1529,7 @@ def main():
                 sl_s_dt = datetime.fromtimestamp(sl_s)
                 sl_e_dt = datetime.fromtimestamp(sl_e)
                 sync_clock.reset_slice(sl_s)
-                workers = max(1, min(args.workers, 6, len(scan_cams)))
+                workers = _effective_workers(args.workers, 10, len(scan_cams))
                 with ThreadPoolExecutor(max_workers=workers) as ex:
                     futs = [ex.submit(process_camera, cam, cfg, YOLO(resolved_model_path, task="detect"), reader, "playback", args.date, sl_s_dt, sl_e_dt, out_dir, sl_s_dt.strftime("%H:%M"), sl_e_dt.strftime("%H:%M"), 0, False, args.mission, args.target_plate, args.target_color, args.speed_mode, None, None, None, sync_clock, audit_tracker) for cam in scan_cams]
                     for f in futs:
@@ -1533,7 +1574,7 @@ def main():
                 elif rt["kind"] == "missed_hunt_wide":
                     v_stop = threading.Event()
                     v_clock = SyncClockController(rt["winStartTs"], rt["winEndTs"], slice_sec=360.0, max_skew_sec=6.0)
-                    v_workers = max(1, min(args.workers, 3, len(rt["cams"])))
+                    v_workers = _effective_workers(args.workers, 6, len(rt["cams"]))
                     with ThreadPoolExecutor(max_workers=v_workers) as ex:
                         futs = [ex.submit(
                             process_camera, cam, cfg, YOLO(resolved_model_path, task="detect"), reader, "playback", args.date,
@@ -1566,13 +1607,17 @@ def main():
             print(f"[ERR] {err_msg}", flush=True)
             send_heartbeat(cfg, "error", "playback", args.date, args.start, args.end, "", err_msg)
             return
+        if ROLE_LEARNER is not None:
+            updated_roles = ROLE_LEARNER.apply_to_registry(data_dir)
+            if updated_roles > 0:
+                print(f"[CAM-LEARN] จัดหมวดหมู่กล้องอัตโนมัติจากการติดตามจริง {updated_roles} กล้อง", flush=True)
         va_summary = (AGENT_STATE.get("verify_audit") or {}).get("summary", "")
         fail_note = f" · กล้องหลุด {c_fail} ช่วง" if c_fail else ""
         done_msg = f"สแกนภาพจริงแล้ว {f_proc:,} เฟรม ({c_open} กล้อง) พบ {AGENT_STATE['events_found']} รายการ{fail_note}" + (f" · {va_summary}" if va_summary else "")
         print(f"=== {done_msg} ===", flush=True)
         send_heartbeat(cfg, "done", "playback", args.date, args.start, args.end, "", done_msg)
     elif args.mode == "study":
-        run_study_loop(selected_cams, cfg, resolved_model_path, args.date, duration_min=int(args.duration_min or 0), workers=int(args.workers or 3))
+        run_study_loop(selected_cams, cfg, resolved_model_path, args.date, duration_min=int(args.duration_min or 0), workers=int(args.workers or 10), data_dir=data_dir)
     else:
         cam_desc = f"{len(selected_cams)} กล้อง" if len(selected_cams) > 1 else f"{selected_cams[0]['id']} (D{selected_cams[0]['ch']})"
         dur_txt = f" · ตั้งเวลา {AGENT_STATE['duration_min']} นาที" if AGENT_STATE["duration_min"] > 0 else " · ต่อเนื่อง"
@@ -1584,7 +1629,7 @@ def main():
                     f.result()
         else:
             # Cooperative priority-relay live scheduler on CPU: alerted zones' parking cams engage within ~12s
-            patrol_workers = max(1, min(args.workers, 3))
+            patrol_workers = _effective_workers(args.workers, 10, len(selected_cams))
             patrol_sec = 12
             cursor = 0
             while True:
@@ -1606,7 +1651,7 @@ def main():
             send_heartbeat(cfg, "done", "live", args.date, "", "", cam_desc, done_msg)
 
 
-def run_study_loop(selected_cams, cfg, resolved_model_path, date_str, duration_min=0, workers=3):
+def run_study_loop(selected_cams, cfg, resolved_model_path, date_str, duration_min=0, workers=10, data_dir=""):
     """24/7 low-CPU study mode: motion-gated sub-stream round-robin, NO JPEG saved to disk.
     Continuously updates Online Memory, Hourly Scene Baselines, Auto-Topology, and text reports.
     """
@@ -1617,9 +1662,9 @@ def run_study_loop(selected_cams, cfg, resolved_model_path, date_str, duration_m
     send_heartbeat(cfg, "running", "study", date_str, "", "", cam_desc, f"🧠 เริ่มโหมดเฝ้าเรียนรู้ 24 ชม. ({cam_desc} · รายงานข้อความอย่างเดียว ไม่เก็บภาพ)")
     model = YOLO(resolved_model_path, task="detect")
     model_lock = threading.Lock()
-    batch_size = max(1, min(int(workers or 3), 3, len(selected_cams)))
     cursor = 0
     last_hb = 0.0
+    last_role_save = time.time()
 
     def _study_one(cam):
         url = build_rtsp_url(cfg, cam["ch"], "live", 2)
@@ -1657,6 +1702,10 @@ def run_study_loop(selected_cams, cfg, resolved_model_path, date_str, duration_m
 
             now_ts = time.time()
             hr = datetime.fromtimestamp(now_ts).hour
+            if ROLE_LEARNER is not None and (cars or persons):
+                fw_s = max(1.0, float(frame.shape[1])) if hasattr(frame, "shape") else 1280.0
+                max_cw_s = max((max(0.0, float(b[2]) - float(b[0])) / fw_s for b, _ in cars), default=0.0)
+                ROLE_LEARNER.record(cam["id"], cars=len(cars), persons=len(persons), max_car_w_ratio=max_cw_s)
             if INTEL_DB is not None:
                 is_anom, anom_msg = INTEL_DB.update_baseline(cam["id"], hr, len(cars), len(persons))
                 if is_anom and anom_msg:
@@ -1695,6 +1744,7 @@ def run_study_loop(selected_cams, cfg, resolved_model_path, date_str, duration_m
     while True:
         if duration_min > 0 and (time.time() * 1000.0 - start_ms) >= duration_min * 60000.0:
             break
+        batch_size = _effective_workers(workers, 10, len(selected_cams))
         batch = []
         for _ in range(batch_size):
             batch.append(selected_cams[cursor % len(selected_cams)])
@@ -1703,6 +1753,9 @@ def run_study_loop(selected_cams, cfg, resolved_model_path, date_str, duration_m
             list(ex.map(_study_one, batch))
 
         now_s = time.time()
+        if data_dir and ROLE_LEARNER is not None and (now_s - last_role_save) >= 120.0:
+            last_role_save = now_s
+            ROLE_LEARNER.apply_to_registry(data_dir)
         cpu_now = CPU_GUARD.sample_cpu() if hasattr(CPU_GUARD, "sample_cpu") else 0.0
         if now_s - last_hb >= 3.0:
             last_hb = now_s

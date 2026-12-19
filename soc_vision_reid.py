@@ -1288,15 +1288,19 @@ class VehicleHuntQueue:
         c_end = float(clip_end_ts)
         for idx, it in enumerate(candidates, start=1):
             zone = it["zone"]
-            park_ids = [cid for cid in ZONE_PARK_CAMS.get(zone, []) if cid in s2_by_id]
-            if not park_ids and zone:
-                for adj_z in CAMERA_GRAPH.get(zone, set()):
-                    if adj_z == zone:
-                        continue
-                    for cid in ZONE_PARK_CAMS.get(adj_z, []):
-                        if cid in s2_by_id and cid not in park_ids:
-                            park_ids.append(cid)
-            park_cams = [s2_by_id[cid] for cid in park_ids] if park_ids else list(s2_list)
+            if it.get("entryCam") in MAIN_ENTRANCE_CAMS:
+                role_rank = {"park": 0, "hybrid": 1, "plate": 2, "person": 3}
+                park_cams = sorted(s2_list, key=lambda c: (role_rank.get(c.get("role", "hybrid"), 2), int(c.get("ch", 0))))
+            else:
+                park_ids = [cid for cid in ZONE_PARK_CAMS.get(zone, []) if cid in s2_by_id]
+                if not park_ids and zone:
+                    for adj_z in CAMERA_GRAPH.get(zone, set()):
+                        if adj_z == zone:
+                            continue
+                        for cid in ZONE_PARK_CAMS.get(adj_z, []):
+                            if cid in s2_by_id and cid not in park_ids:
+                                park_ids.append(cid)
+                park_cams = [s2_by_id[cid] for cid in park_ids] if park_ids else list(s2_list)
 
             win_s = max(c_start, it["entryTs"] - float(lead_sec))
             win_e = min(c_end, it["entryTs"] + float(follow_sec))
@@ -1360,6 +1364,51 @@ class VehicleHuntQueue:
             "currentId": str(current_id or ""),
             "items": items,
         }
+
+
+def merge_convoy_hunt_tasks(tasks):
+    """Merge overlapping multi-car hunt windows into convoy sweeps so 10 eyes chase all together."""
+    if not tasks:
+        return []
+    ordered = sorted(tasks, key=lambda t: float(t.get("winStartTs") or 0.0))
+    groups = []
+    for t in ordered:
+        ws = float(t.get("winStartTs") or 0.0)
+        we = float(t.get("winEndTs") or 0.0)
+        if groups and ws <= groups[-1]["winEndTs"]:
+            g = groups[-1]
+            g["targets"].append(t)
+            g["winStartTs"] = min(g["winStartTs"], ws)
+            g["winEndTs"] = max(g["winEndTs"], we)
+            seen = {c["id"] for c in g["parkCams"]}
+            for c in t.get("parkCams") or []:
+                if c["id"] not in seen:
+                    seen.add(c["id"])
+                    g["parkCams"].append(c)
+        else:
+            groups.append({
+                "id": t["id"],
+                "entryCam": t.get("entryCam", ""),
+                "zone": t.get("zone", ""),
+                "winStartTs": ws,
+                "winEndTs": we,
+                "needsRewind": bool(t.get("needsRewind")),
+                "parkCams": list(t.get("parkCams") or []),
+                "targets": [t],
+            })
+    total = len(groups)
+    for idx, g in enumerate(groups, start=1):
+        plates = []
+        for t in g["targets"]:
+            p = str(t.get("plate") or "").strip()
+            if p and p not in plates:
+                plates.append(p)
+        g["index"] = idx
+        g["total"] = total
+        g["plate"] = " + ".join(plates[:4]) or "ไม่ทราบป้าย"
+        g["plateNorm"] = g["targets"][0].get("plateNorm", "") if len(g["targets"]) == 1 else ""
+        g["vehicleKey"] = g["targets"][0].get("vehicleKey", "") if len(g["targets"]) == 1 else ""
+    return groups
 
 
 class _WinFileTime(ctypes.Structure):

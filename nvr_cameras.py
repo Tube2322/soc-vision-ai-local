@@ -552,3 +552,71 @@ def discover_and_classify_all_cameras(cfg, data_dir, max_channels=64, progress_c
         "byRole": by_role,
         "source": source,
     }
+
+
+class CameraRoleLearner:
+    """Thread-safe learner that auto-categorizes uncategorized cameras during live/playback tracking."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._stats = {}
+
+    def record(self, cam_id, cars=0, persons=0, plate_hits=0, max_car_w_ratio=0.0, parked_events=0):
+        cid = str(cam_id or "").strip().upper()
+        if not cid or (cars <= 0 and persons <= 0 and plate_hits <= 0 and parked_events <= 0):
+            return
+        with self._lock:
+            st = self._stats.get(cid)
+            if st is None:
+                st = {
+                    "samples": 0,
+                    "cars": 0,
+                    "persons": 0,
+                    "plate_hits": 0,
+                    "max_car_w_ratio": 0.0,
+                    "parked_events": 0,
+                }
+                self._stats[cid] = st
+            st["samples"] += 1
+            st["cars"] += max(0, int(cars))
+            st["persons"] += max(0, int(persons))
+            st["plate_hits"] += max(0, int(plate_hits))
+            st["max_car_w_ratio"] = max(float(st["max_car_w_ratio"]), float(max_car_w_ratio or 0.0))
+            st["parked_events"] += max(0, int(parked_events))
+
+    def apply_to_registry(self, data_dir):
+        with self._lock:
+            snapshot = {k: dict(v) for k, v in self._stats.items()}
+        if not snapshot:
+            return 0
+        cams = load_camera_registry(data_dir)
+        if not cams:
+            return 0
+        changed = 0
+        for cam in cams:
+            cid = str(cam.get("id") or "").strip().upper()
+            if cam.get("roleSource") in ("known_entrance", "manual") or cid in PINNED_ENTRANCE_CAMS:
+                continue
+            st = snapshot.get(cid)
+            if not st or st["samples"] < 2:
+                continue
+            if st["plate_hits"] >= 2 and st["parked_events"] == 0 and st["max_car_w_ratio"] >= 0.16:
+                role = "plate"
+            elif st["plate_hits"] >= 1 and (st["parked_events"] >= 1 or st["cars"] >= 4):
+                role = "hybrid"
+            elif st["parked_events"] >= 1 or st["cars"] >= 2:
+                role = "park"
+            elif st["persons"] >= 2:
+                role = "person"
+            else:
+                continue
+            note = f"AI จัดหมวดจากการติดตามจริง: ป้าย {st['plate_hits']} · รถจอด {st['parked_events']} · รถ {st['cars']} · คน {st['persons']}"
+            if cam.get("role") != role or cam.get("roleSource") != "auto_learned" or cam.get("angleNote") != note:
+                cam["role"] = role
+                cam["label"] = ROLE_LABELS[role]
+                cam["roleSource"] = "auto_learned"
+                cam["angleNote"] = note
+                changed += 1
+        if changed > 0:
+            save_camera_registry(data_dir, cams)
+        return changed

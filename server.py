@@ -126,9 +126,9 @@ def normalize_command(raw):
     mode = c.get("mode") if c.get("mode") in ("live", "playback", "study", "test") else ("test" if op == "snapshot" else "live")
     mission = c.get("mission") if c.get("mission") in ("plate_person", "plate_only", "person_only") else "plate_person"
     try:
-        workers = max(1, min(6, int(round(float(c.get("workers") or 4)))))
+        workers = max(1, min(12, int(round(float(c.get("workers") or 10)))))
     except Exception:
-        workers = 4
+        workers = 10
     try:
         dur_min = max(0, min(720, int(round(float(c.get("durationMin") or 0)))))
     except Exception:
