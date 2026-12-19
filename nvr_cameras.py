@@ -19,6 +19,8 @@ ROLE_LABELS = {
 }
 
 DEFAULT_CAMERAS = [
+    # Main hospital entrance (pinned first priority for plate capture)
+    {"id": "FD-OD-5-8", "ch": 33, "role": "plate",  "zone": "ทางเข้าโรงพยาบาล (โซน 5)", "label": ROLE_LABELS["plate"], "roleSource": "known_entrance", "angleNote": "ทางเข้าหลักโรงพยาบาล → จับป้ายทะเบียนด่านแรก", "enabled": True},
     # Plate Capture (3)
     {"id": "FD-OD-1-1", "ch": 1,  "role": "plate",  "zone": "ทางเข้า โซน 1", "label": ROLE_LABELS["plate"],  "roleSource": "known_map", "angleNote": "", "enabled": True},
     {"id": "FD-OD-2-1", "ch": 10, "role": "plate",  "zone": "ทางเข้า โซน 2", "label": ROLE_LABELS["plate"],  "roleSource": "known_map", "angleNote": "", "enabled": True},
@@ -49,6 +51,7 @@ _GENERIC_NAME_RE = re.compile(r"^(ip\s*camera|camera|cam|channel|ch|video\s*inpu
 _INDOOR_KW = ("IN", "DOOR", "LOBBY", "HALL", "STAIR", "WALK", "EXIT", "ENTRANCE", "CORRIDOR", "ROOM", "OPD", "ER", "IPD", "ELEV")
 _PLATE_KW = ("GATE", "BARRIER", "PLATE", "ALPR", "LPR")
 _PARK_KW = ("OD", "PARK", "LOT", "GARAGE")
+PINNED_ENTRANCE_CAMS = {"FD-OD-5-8"}
 
 
 def _local_tag(tag):
@@ -378,7 +381,11 @@ def classify_camera_angle(frame_bgr, yolo_model=None, plate_locator=None, cam_na
         if len(box) >= 4:
             max_car_w_ratio = max(max_car_w_ratio, max(0.0, float(box[2]) - float(box[0])) / float(fw))
 
-    if (plate_hits >= 1 and (max_car_w_ratio >= 0.16 or car_count <= 2)) or max_car_w_ratio >= 0.24:
+    if str(cam_name or "").strip().upper() in PINNED_ENTRANCE_CAMS:
+        role = "plate"
+        source = "known_entrance"
+        note = "ทางเข้าหลักโรงพยาบาล → จับป้ายทะเบียนด่านแรก"
+    elif (plate_hits >= 1 and (max_car_w_ratio >= 0.16 or car_count <= 2)) or max_car_w_ratio >= 0.24:
         role = "plate"
         source = "auto_angle"
         note = "มุมใกล้/เห็นป้ายชัด → จับป้ายทะเบียน"
@@ -398,14 +405,14 @@ def classify_camera_angle(frame_bgr, yolo_model=None, plate_locator=None, cam_na
         role = "plate"
         source = "auto_name"
         note = "ชื่อกล้องระบุทางเข้า/ด่าน → จับป้ายทะเบียน"
-    elif _name_has_any(cam_name, _PARK_KW):
-        role = "park"
-        source = "auto_name"
-        note = "ชื่อกล้องระบุพื้นที่ภายนอก/ลานจอด → ดูจุดจอด"
     elif fallback_role in ROLE_LABELS:
         role = fallback_role
         source = "known_map"
         note = "ยังไม่พบรถ/คนในเฟรมตัวอย่าง → คงบทบาทเดิมไว้ก่อน"
+    elif _name_has_any(cam_name, _PARK_KW):
+        role = "park"
+        source = "auto_name"
+        note = "ชื่อกล้องระบุพื้นที่ภายนอก/ลานจอด → ดูจุดจอด"
     else:
         role = "hybrid"
         source = "auto_default"

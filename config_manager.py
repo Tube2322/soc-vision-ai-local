@@ -12,7 +12,7 @@ import socket
 import threading
 from urllib.parse import urlparse
 
-APP_VERSION = "1.8.4-local"
+APP_VERSION = "1.8.5-local"
 DEFAULT_UPDATE_MANIFEST_URL = "https://github.com/Tube2322/soc-vision-ai-local/releases/latest/download/manifest.json"
 
 DEFAULT_CONFIG = {

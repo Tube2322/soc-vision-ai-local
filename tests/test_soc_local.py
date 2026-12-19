@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "1.8.4-local")
+        self.assertEqual(cn["version"], "1.8.5-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -1578,6 +1578,30 @@ class TestNvrCameraDiscoveryAndAngle(unittest.TestCase):
 
             self.assertEqual(res_empty["total"], 5)
             self.assertEqual(res_empty["droppedOffline"], 0)
+
+    def test_pinned_entrance_and_fallback_role_preserved(self):
+        from nvr_cameras import classify_camera_angle
+        from soc_vision_reid import CAMERA_ZONE_MAP, cameras_connected
+
+        ent = classify_camera_angle(
+            None,
+            cam_name="FD-OD-5-8",
+            detections={"cars": [], "persons": [], "plate_hits": 0},
+        )
+        self.assertEqual(ent["role"], "plate")
+        self.assertEqual(ent["roleSource"], "known_entrance")
+
+        kept = classify_camera_angle(
+            None,
+            cam_name="FD-OD-1-1",
+            fallback_role="plate",
+            detections={"cars": [], "persons": [], "plate_hits": 0},
+        )
+        self.assertEqual(kept["role"], "plate")
+        self.assertEqual(kept["roleSource"], "known_map")
+
+        self.assertEqual(CAMERA_ZONE_MAP.get("FD-OD-5-8"), "Z5")
+        self.assertEqual(cameras_connected("FD-OD-5-8", "FD-OD-1-3"), 0.80)
 
 
 class TestIntelligenceAndPersonRelay(unittest.TestCase):
