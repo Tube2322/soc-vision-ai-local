@@ -224,6 +224,8 @@ plate_pool_lock = threading.Lock()
 status_lock = threading.Lock()
 preview_lock = threading.Lock()
 last_preview_ts = [0.0]
+last_preview_by_cam = {}
+_ASYNC_OCR_EX = ThreadPoolExecutor(max_workers=2, thread_name_prefix="soc-ocr")
 recent_plates = []  # [{ts, plate, conf, cam, car_b64, car_path}]
 MESH = None
 DEDUP_MEM = None
@@ -517,10 +519,15 @@ def maybe_push_preview(cfg, frame, cam_label, mode, date_str, start_t, end_t, si
         interval = max(0.3, min(10.0, float(cfg.get("preview_interval_sec", 1.0))))
     except Exception:
         interval = 1.0
+    cam_key = str(cam_id or cam_label or "")
     with preview_lock:
-        if not force and (now - last_preview_ts[0]) < interval:
-            return False
+        if not force:
+            if (now - last_preview_by_cam.get(cam_key, 0.0)) < interval:
+                return False
+            if (now - last_preview_ts[0]) < 0.25:
+                return False
         last_preview_ts[0] = now
+        last_preview_by_cam[cam_key] = now
     with status_lock:
         AGENT_STATE["frame_seq"] += 1
         cur_seq = AGENT_STATE["frame_seq"]
@@ -735,6 +742,7 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
     is_entrance_or_plate = (cam["role"] == "plate" or is_pinned_entrance)
     prev_motion_gray = None
     fallback_tracks = {}
+    pending_ocr_futs = []
     last_wall = 0.0
     last_pause_hb = 0.0
     last_burst_rewind_ts = -1e9
@@ -990,9 +998,12 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                 "action": obs["action"],
                 "reason": obs["reason"],
             }
+        chase_preview_force = bool(hunt_task is not None and len(cars) > 0)
+        chase_preview_msg = f"🎯 กำลังตามรถที่ {cam_label} (พบ {len(cars)} คัน)" if chase_preview_force else ""
         maybe_push_preview(
             cfg, frame, cam_label, mode, date_str, start_t, end_t, sim_ts, cars, persons,
-            plates_by_tid=plates_by_tid, force=bool(obs["changed"]),
+            plates_by_tid=plates_by_tid, force=bool(obs["changed"] or chase_preview_force),
+            message=chase_preview_msg,
             car_labels_by_tid=car_labels_by_tid, cam_id=cam["id"],
             current_speed=obs["speed"], speed_mode=speed_ctrl.mode,
             ai_reason=obs["reason"], ai_decision=ai_dec_payload,
@@ -1133,6 +1144,122 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                 sharpness = compute_crop_sharpness(car_crop) if should_ocr else 100.0
                 if should_ocr and (not is_entrance_or_plate) and sharpness < 28.0 and elapsed < 2.0 and mission != "plate_only":
                     continue
+                # Non-blocking async OCR + Rule 2 Shot #1 emit for non-entrance plate/hybrid cameras
+                async_ocr = bool(should_ocr and (not is_pinned_entrance) and (mission in ("plate_only", "plate_person")) and cam["role"] in ("plate", "hybrid"))
+                if async_ocr:
+                    frame_snap = frame.copy()
+                    box_snap = list(box)
+                    sim_ts_snap = float(sim_ts)
+                    cls_id_snap = int(cls_id)
+                    tid_snap = int(tid)
+                    sharp_snap = float(sharpness)
+                    st_ref = st
+                    want_img_snap = bool(save_images)
+                    def _run_ocr_and_emit(
+                        _frame=frame_snap, _box=box_snap, _ts=sim_ts_snap, _cls=cls_id_snap,
+                        _tid=tid_snap, _sharp=sharp_snap, _st=st_ref, _want_img=want_img_snap,
+                    ):
+                        _plate, _conf, _brand = read_plate(reader, _frame, _box)
+                        if _plate:
+                            plate_voter.add(_tid, _plate, _conf, _sharp)
+                            _vp, _vc = plate_voter.best(_tid)
+                            if _vp:
+                                _plate, _conf = _vp, _vc
+                        _h, _w = _frame.shape[:2]
+                        _bx1, _by1, _bx2, _by2 = [int(v) for v in _box]
+                        _crop = _frame[max(0, _by1):min(_h, _by2), max(0, _bx1):min(_w, _bx2)]
+                        _cy1 = max(0, _by1 + int((_by2 - _by1) * 0.25))
+                        _cy2 = min(_h, _by1 + int((_by2 - _by1) * 0.75))
+                        _cx1 = max(0, _bx1 + int((_bx2 - _bx1) * 0.20))
+                        _cx2 = min(_w, _bx1 + int((_bx2 - _bx1) * 0.80))
+                        _vtype = format_vehicle_label(_cls, _box, brand_model=_brand)
+                        _vcolor = detect_color_thai(_frame[_cy1:_cy2, _cx1:_cx2])
+                        _dt = datetime.fromtimestamp(_ts)
+                        _ttag = _dt.strftime("%Y%m%d_%H%M%S")
+                        _cpath, _cb64 = "", ""
+                        if _want_img and _norm_plate(_plate):
+                            _cpath = os.path.join(out_dir, f"{_ttag}_{cam['id']}_id{_tid}_car.jpg")
+                            cv2.imwrite(_cpath, _frame)
+                            _cb64 = encode_jpg_b64(_frame)
+                        _j = MESH.report_vehicle(
+                            cam["id"], cam["zone"], cam["role"], _ts,
+                            _plate, _conf, _vtype, _vcolor, _crop,
+                            car_b64=_cb64, car_path=_cpath,
+                        ) if MESH else None
+                        _rvtype = format_vehicle_label(_cls, _box, brand_model=_brand, remembered_type=(_j.get("v_type", "") if _j else ""))
+                        _res_plate = _j["plate"] if _j and _j.get("plate") else _plate
+                        _res_conf = _j["conf"] if _j and _j.get("conf") else _conf
+                        _res_entry = _j["entry_cam"] if _j and _j.get("entry_cam") else cam["id"]
+                        _res_route = list(_j["route"]) if _j else [cam["id"]]
+                        _res_ms = int(_j.get("match_score") or 0) if _j else 0
+                        _res_mr = _j.get("match_reason", "") if _j else ""
+                        _res_vc = int(_j.get("visit_count") or 1) if _j else 1
+                        _res_vk = _j["vehicle_key"] if _j else ""
+                        _st.update({
+                            "saved_car": True, "ts": _ts, "ts_tag": _ttag,
+                            "plate": _res_plate, "conf": _res_conf, "entry_cam": _res_entry,
+                            "car_path": (_j["car_path"] if _j and _j.get("car_path") else _cpath),
+                            "car_b64": (_j["car_b64"] if _j and _j.get("car_b64") else _cb64),
+                            "v_type": _rvtype, "v_color": (_j["v_color"] if _j and _j.get("v_color") else _vcolor),
+                            "vehicle_key": _res_vk, "route": _res_route,
+                            "match_score": _res_ms, "match_reason": _res_mr, "visit_count": _res_vc,
+                        })
+                        if _plate:
+                            if ROLE_LEARNER is not None:
+                                ROLE_LEARNER.record(cam["id"], cars=1, plate_hits=1)
+                            with plate_pool_lock:
+                                recent_plates.append({"ts": _ts, "plate": _plate, "conf": _conf, "cam": cam["id"], "car_b64": _cb64, "car_path": _cpath, "v_type": _rvtype, "v_color": _vcolor})
+                                if len(recent_plates) > 3000:
+                                    recent_plates.pop(0)
+                            print(f"[{_dt.strftime('%H:%M:%S')}] {cam['id']} ป้าย='{_plate}' ({_conf}%) {_rvtype} สี{_vcolor} · เส้นทาง={'->'.join(_res_route)}", flush=True)
+                        if hunt_queue is not None and hunt_task is None:
+                            hunt_queue.add_sighting(_res_plate, cam["id"], _ts, vehicle_key=_res_vk, v_type=_rvtype, v_color=_st["v_color"])
+                            with status_lock:
+                                AGENT_STATE["hunt_queue"] = hunt_queue.get_summary()
+                        if audit_tracker is not None and hunt_task is None and not _norm_plate(_res_plate):
+                            audit_tracker.record_unreadable_plate(cam["id"], _ts, _res_vk)
+                        _plate_ok = bool(_norm_plate(_res_plate))
+                        if mission != "plate_only" and not _plate_ok:
+                            return
+                        _matched = bool(t_plate_norm and _res_plate and t_plate_norm in _norm_plate(_res_plate))
+                        if mission == "plate_only" and t_plate_norm and not _matched:
+                            return
+                        _scope = "plate_only" if mission == "plate_only" else "plate_confirmed"
+                        if DEDUP_MEM is not None:
+                            _dup, _rsn = DEDUP_MEM.is_duplicate(_scope, date_str, cam["id"], _ts, plate=_res_plate, vehicle_key=_res_vk)
+                            if _dup:
+                                with status_lock:
+                                    AGENT_STATE["dedup_skipped"] += 1
+                                return
+                        if not _want_img:
+                            if INTEL_DB is not None:
+                                INTEL_DB.add_report("plate_live", cam["id"], f"🚗 พบรถ {_res_plate or 'ไม่ชัด'} ({_rvtype} {_st['v_color']}) ที่ {cam['id']} (รายงานข้อความ)")
+                            if DEDUP_MEM is not None:
+                                DEDUP_MEM.mark_captured(_scope, date_str, cam["id"], _ts, event_id=f"txt_{cam['id']}_{_ttag}_{_tid}", plate=_res_plate, vehicle_key=_res_vk)
+                            return
+                        _note = "📸 คอนเฟิร์มป้ายทะเบียนแล้ว" if mission != "plate_only" else f"จับป้ายทะเบียน ({'ย้อนหลัง' if mode == 'playback' else 'สด'})"
+                        _ev = {
+                            "id": f"{cam['id']}_{_ttag}_{_tid}", "date": date_str, "capturedAt": int(_ts * 1000),
+                            "plate": _res_plate or "รอตรวจสอบป้าย", "plateConf": _res_conf,
+                            "vehicleType": _rvtype, "vehicleColor": _st["v_color"],
+                            "entryCam": _res_entry, "parkCam": cam["id"], "zone": cam["zone"],
+                            "routePath": _res_route, "matchScore": _res_ms, "matchReason": _res_mr, "visitCount": _res_vc,
+                            "status": "alert" if _matched else "pending",
+                            "note": f"{'🎯 ตรงทะเบียนเป้าหมาย · ' if _matched else ''}{_note} · {cam['id']} (D{cam['ch']})",
+                            "carImg": _st["car_b64"], "personImg": "", "source": "rtsp-" + mode,
+                        }
+                        save_csv(out_dir, [_dt.strftime("%H:%M:%S"), date_str, _ev["plate"], _res_conf, _res_entry, cam["id"], cam["zone"], _st["car_path"], ""])
+                        _pushed = push_to_web(cfg, _ev)
+                        if DEDUP_MEM is not None:
+                            DEDUP_MEM.mark_captured(_scope, date_str, cam["id"], _ts, event_id=_ev["id"], plate=_res_plate, vehicle_key=_res_vk)
+                        with status_lock:
+                            AGENT_STATE["events_found"] += 1
+                        send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, f"{_note} · {_ev['plate']} ({cam_label})")
+                        print(f"[{_dt.strftime('%H:%M:%S')}] ✓ {cam['id']} {_note}='{_ev['plate']}' {'(ขึ้นเว็บแล้ว)' if _pushed else '(เซฟในเครื่องแล้ว)'}", flush=True)
+                    st["saved_car"] = True
+                    pending_ocr_futs.append(_ASYNC_OCR_EX.submit(_run_ocr_and_emit))
+                    continue
+
                 plate, conf, brand_model = read_plate(reader, frame, box) if should_ocr else ("", 0, "")
                 if should_ocr and plate:
                     plate_voter.add(tid, plate, conf, sharpness)
@@ -1460,6 +1587,11 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
             AGENT_STATE["cams_failed"] += 1
             if not AGENT_STATE["last_error"]:
                 AGENT_STATE["last_error"] = f"เปิดช่อง {cam_label} ได้แต่ไม่ได้รับภาพ (0 เฟรม)"
+    for _ofut in pending_ocr_futs:
+        try:
+            _ofut.result()
+        except Exception as _oe:
+            print(f"[OCR-ERR] {cam_label}: {_oe}", flush=True)
     if mode == "playback" and frames_read == 0 and audit_tracker is not None and start_dt and end_dt:
         audit_tracker.record_failed_slice(cam["id"], start_dt.timestamp(), end_dt.timestamp(), "zero_frames")
     if sync_clock is not None and mode == "playback":
@@ -1670,7 +1802,7 @@ def main():
                     has_both_entrances = ({"FD-OD-5-8", "FD-OD-5-7"}.issubset({c["id"] for c in stage1}))
                     pair_confirmer = EntrancePairConfirmer(("FD-OD-5-8", "FD-OD-5-7"), max_gap_sec=45.0) if has_both_entrances else None
                     topo_w = INTEL_DB.get_outbound_weights(stage1[0]["id"]) if (INTEL_DB is not None and stage1) else None
-                    instant_ex = ThreadPoolExecutor(max_workers=1) if stage2 else None
+                    instant_ex = ThreadPoolExecutor(max_workers=2) if stage2 else None
                     instant_futs = []
                     dispatched_lock = threading.Lock()
                     dispatched_ts = []
@@ -1697,8 +1829,7 @@ def main():
                             itask = i_tasks[0]
                             t_ws = datetime.fromtimestamp(itask["winStartTs"])
                             t_we = datetime.fromtimestamp(itask["winEndTs"])
-                            i_workers = max(4, min(8, int(args.workers or 10) - len(stage1)))
-                            i_workers = _effective_workers(i_workers, 8, len(itask["parkCams"]))
+                            i_workers = _effective_workers(args.workers, 10, len(itask["parkCams"]))
                             i_msg = f"⚡ ไล่ตามทันที ({itask['plate']}) · {t_ws.strftime('%H:%M:%S')}–{t_we.strftime('%H:%M:%S')} ({i_workers} ตาคู่ขนานกับทางเข้า)"
                             print(f"[INSTANT-HUNT] {i_msg}", flush=True)
                             send_heartbeat(

@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.1.4-local")
+        self.assertEqual(cn["version"], "2.1.5-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -2360,6 +2360,24 @@ class TestBrainSyncAndVault(unittest.TestCase):
         plan = hq.build_hunt_plan(s2, 1190.0, 1400.0, target_plate="8794")
         self.assertEqual(len(plan), 1)
         self.assertEqual(plan[0]["entryCam"], "FD-OD-5-8")
+
+    def test_v215_per_cam_preview_does_not_starve_chase_camera(self):
+        from unittest.mock import patch
+        import numpy as np
+        spa = self._import_spa()
+
+        sent = []
+        img = np.zeros((180, 320, 3), dtype=np.uint8)
+        cfg = {"preview_interval_sec": 5.0}
+        with patch.object(spa, "send_heartbeat", side_effect=lambda *a, **kw: sent.append(kw.get("cam_id")) or True), \
+             patch.object(spa, "annotate_preview", return_value="dGVzdA=="):
+            spa.last_preview_ts[0] = 0.0
+            spa.last_preview_by_cam.clear()
+            ok1 = spa.maybe_push_preview(cfg, img, "FD-OD-5-8 (D33)", "playback", "2026-12-19", "06:30", "06:35", 1000.0, [], [], cam_id="FD-OD-5-8", force=False)
+            ok2 = spa.maybe_push_preview(cfg, img, "FD-OD-1-1 (D1)", "playback", "2026-12-19", "06:30", "06:35", 1000.0, [(1, [10, 10, 80, 80])], [], cam_id="FD-OD-1-1", force=True)
+        self.assertTrue(ok1)
+        self.assertTrue(ok2)
+        self.assertEqual(sent, ["FD-OD-5-8", "FD-OD-1-1"])
 
 
 if __name__ == "__main__":
