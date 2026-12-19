@@ -721,7 +721,7 @@ def _select_detect_classes(mission, cam_role, active_cars, sim_ts):
     if cam_role in ("park", "hybrid") and any(
         st.get("saved_car")
         and (not st.get("saved_person"))
-        and 2.0 <= (sim_ts - float(st.get("stopped_since", sim_ts))) <= 45.0
+        and 0.8 <= (sim_ts - float(st.get("stopped_since", sim_ts))) <= 45.0
         for st in (active_cars or {}).values()
     ):
         return [0, 2, 5, 7]
@@ -733,9 +733,9 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
         model = _get_thread_yolo(model)
     if save_images is None:
         save_images = (mode in ("playback", "test"))
-    # Sub-Stream (2) for fast playback scouting; Main Stream (1) for forced reread, plate_only, x1, or live plate/hybrid
+    # Sub-Stream (2) for fast parking scouting; Main Stream (1) for plate cameras, forced reread, plate_only, x1, or live plate/hybrid
     if mode == "playback":
-        stream_code = 1 if (force_main_stream or speed_mode == "1" or mission == "plate_only") else 2
+        stream_code = 1 if (force_main_stream or speed_mode == "1" or mission == "plate_only" or cam["role"] == "plate") else 2
     else:
         stream_code = 1 if (force_main_stream or cam["role"] in ("plate", "hybrid")) else 2
     url = build_rtsp_url(cfg, cam["ch"], mode, stream_code, start_dt, end_dt)
@@ -1190,7 +1190,7 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
             move_px = ((cx_now - st["last_cx"]) ** 2 + (cy_now - st["last_cy"]) ** 2) ** 0.5
             st["last_cx"], st["last_cy"] = cx_now, cy_now
             car_diag = ((box[2] - box[0]) ** 2 + (box[3] - box[1]) ** 2) ** 0.5
-            if move_px > max(6.0, car_diag * 0.04):
+            if move_px > max(10.0, car_diag * 0.06):
                 st["stopped_since"] = sim_ts
             stopped_sec = max(0.0, sim_ts - st["stopped_since"])
             elapsed = sim_ts - st["t0"]
@@ -1351,7 +1351,7 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                 ts_tag = dt_obj.strftime("%Y%m%d_%H%M%S")
                 car_path = ""
                 car_b64 = ""
-                want_car_img = bool(save_images) and bool(_norm_plate(plate)) and not (is_pinned_entrance and mission == "plate_person")
+                want_car_img = bool(save_images) and bool(_norm_plate(plate))
                 if want_car_img:
                     car_path = os.path.join(out_dir, f"{ts_tag}_{cam['id']}_id{tid}_car.jpg")
                     cv2.imwrite(car_path, frame)
@@ -1444,7 +1444,8 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                             "vColor": st.get("v_color", v_color),
                             "cams": [cam["id"]],
                         })
-                    continue
+                    if not _norm_plate(st.get("plate") or plate):
+                        continue
 
                 if hunt_queue is not None and hunt_task is None and cam["role"] in ("plate", "hybrid"):
                     hunt_queue.add_sighting(
@@ -1518,7 +1519,7 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                             continue
 
             # 2) Strict Spawn-at-Door Person Exit + Driver Re-ID Verification (park & hybrid cams)
-            if mission == "plate_person" and cam["role"] in ("park", "hybrid") and st["saved_car"] and not st["saved_person"] and 2.0 <= stopped_sec <= 45.0:
+            if mission == "plate_person" and cam["role"] in ("park", "hybrid") and st["saved_car"] and not st["saved_person"] and 1.0 <= stopped_sec <= 45.0:
                 exiting_pbox = None
                 exit_proof = ""
                 for ptid, pbox in person_tracks:

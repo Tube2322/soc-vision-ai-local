@@ -463,7 +463,7 @@ def check_spawn_at_door(car_box, car_t0, car_stopped_sec, person_box, person_fir
     the car's door zone after the car stopped/parked, not enter from a frame border,
     pass scale/ground-plane sanity, and be stepping AWAY from the car (not boarding).
     """
-    if float(car_stopped_sec) < 2.0:
+    if float(car_stopped_sec) < 1.0:
         return False, "car_not_parked"
     if car_stopped_since is not None and float(person_first_ts) < float(car_stopped_since) - 0.5:
         return False, "passerby_before_stop"
@@ -481,8 +481,8 @@ def check_spawn_at_door(car_box, car_t0, car_stopped_sec, person_box, person_fir
     if float(person_box[3]) < float(car_box[1]) + car_h * 0.15:
         return False, "behind_car_rejected"
     car_w = max(1.0, float(car_box[2]) - float(car_box[0]))
-    eff_pad_now = min(22, max(8, int(car_w * 0.14))) if pad_now is None else pad_now
-    eff_pad_origin = min(14, max(4, int(car_w * 0.08))) if pad_origin is None else pad_origin
+    eff_pad_now = min(48, max(16, int(car_w * 0.28))) if pad_now is None else pad_now
+    eff_pad_origin = min(30, max(10, int(car_w * 0.18))) if pad_origin is None else pad_origin
     if not _box_overlap(car_box, person_box, pad=eff_pad_now):
         return False, "not_near_car"
     if not person_first_box or not _box_overlap(car_box, person_first_box, pad=eff_pad_origin):
@@ -502,7 +502,7 @@ def check_spawn_at_door(car_box, car_t0, car_stopped_sec, person_box, person_fir
         d_now = math.hypot(p_nx - car_cx, p_ny - car_cy)
         if d_now < d_first - 4.0:
             return False, "boarding_car_rejected"
-        if d_now < d_first + 3.0:
+        if d_now < d_first + 1.5:
             return False, "not_exiting_away"
     return True, "spawn_at_door_parked"
 

@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.3.1-local")
+        self.assertEqual(cn["version"], "2.3.2-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -2382,9 +2382,9 @@ class TestBrainSyncAndVault(unittest.TestCase):
 
     def test_v216_spawn_at_door_rejects_moving_car_and_aisle_guard(self):
         car_box = (100, 140, 220, 220)  # 120px wide on 640x360 Sub-Stream -> eff_pad_now=16, eff_pad_origin=9
-        # Car still moving (stopped_sec < 2.0) -> rejected
+        # Car still moving (stopped_sec < 1.0) -> rejected
         ok_mv, code_mv = check_spawn_at_door(
-            car_box, 10.0, 1.2, (200, 135, 232, 215), (200, 135, 232, 215), 14.0, car_stopped_since=12.8
+            car_box, 10.0, 0.4, (200, 135, 232, 215), (200, 135, 232, 215), 14.0, car_stopped_since=13.6
         )
         self.assertFalse(ok_mv)
         self.assertEqual(code_mv, "car_not_parked")
@@ -2396,9 +2396,9 @@ class TestBrainSyncAndVault(unittest.TestCase):
         self.assertFalse(ok_bef)
         self.assertEqual(code_bef, "passerby_before_stop")
 
-        # Security guard walking ~28px away in aisle -> rejected with proportional pad
+        # Security guard walking ~45px away in aisle -> rejected with proportional pad
         ok_guard, code_guard = check_spawn_at_door(
-            car_box, 10.0, 3.0, (248, 135, 275, 215), (248, 135, 275, 215), 14.0, car_stopped_since=12.0
+            car_box, 10.0, 3.0, (265, 135, 295, 215), (265, 135, 295, 215), 14.0, car_stopped_since=12.0
         )
         self.assertFalse(ok_guard)
         self.assertEqual(code_guard, "not_near_car")
@@ -2803,6 +2803,36 @@ class TestBrainSyncAndVault(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
                 ctx.shutdown()
+
+    def test_v232_plate_main_stream_and_door_exit_sensitivity(self):
+        import inspect
+        import soc_vision_reid as svr
+        spa = self._import_spa()
+
+        # 1) Playback uses Main-Stream (1) for plate cameras
+        src = inspect.getsource(spa.process_camera)
+        self.assertIn('cam["role"] == "plate"', src)
+        self.assertIn('if not _norm_plate(st.get("plate") or plate):', src)
+
+        # 2) Vehicle-First enables person detection at 0.8s stopped (still vehicle-only at 0.3s)
+        just_stopped = {1: {"saved_car": True, "saved_person": False, "stopped_since": 99.7}}
+        parked_1s = {1: {"saved_car": True, "saved_person": False, "stopped_since": 99.0}}
+        self.assertEqual(spa._select_detect_classes("plate_person", "park", just_stopped, 100.0), [2, 5, 7])
+        self.assertEqual(spa._select_detect_classes("plate_person", "park", parked_1s, 100.0), [0, 2, 5, 7])
+
+        # 3) check_spawn_at_door accepts driver stepping out at 1.2s within 18% door padding, rejects far aisle guard
+        car_box = (180, 140, 320, 220)  # w=140 -> pad_origin=25, pad_now=39
+        ok_drv, code_drv = svr.check_spawn_at_door(
+            car_box, 10.0, 1.2, (345, 130, 385, 220), (338, 130, 378, 220), 11.2,
+            car_stopped_since=10.0, frame_wh=(640, 360), person_seen=2,
+        )
+        self.assertTrue(ok_drv, f"expected driver accepted, got {code_drv}")
+        ok_grd, code_grd = svr.check_spawn_at_door(
+            car_box, 10.0, 3.0, (460, 130, 500, 220), (455, 130, 495, 220), 13.0,
+            car_stopped_since=10.0, frame_wh=(640, 360), person_seen=2,
+        )
+        self.assertFalse(ok_grd)
+        self.assertEqual(code_grd, "not_near_car")
 
 
 if __name__ == "__main__":
