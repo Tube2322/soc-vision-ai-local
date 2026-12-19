@@ -2766,7 +2766,7 @@
           }).join('')
           + '</div></div></div>';
       } else if (roiModalOpen) {
-        var roiCamsList = (Array.isArray(cameras) && cameras.length) ? cameras : [];
+        var roiCamsList = (Array.isArray(CAMERAS) && CAMERAS.length) ? CAMERAS : [];
         if (!roiCamId && roiCamsList.length) roiCamId = roiCamsList[0].id;
         var curZone = cameraZones[roiCamId] || { include: [], exclude: [] };
         var curFpCount = fpZones.filter(function (z) { return z.camId === roiCamId; }).length;
@@ -2782,6 +2782,7 @@
             return '<option value="' + escapeHtml(c.id) + '"' + (c.id === roiCamId ? ' selected' : '') + '>' + escapeHtml(c.id + ' (D' + (c.ch || '') + ')') + '</option>';
           }).join('')
           + '</select>'
+          + '<button type="button" class="scai-btn soft" data-scai="roi-snap"' + (demoMode ? ' disabled' : '') + '>📸 ดึงภาพกล้องนี้</button>'
           + '<button type="button" class="scai-btn ' + (roiDrawMode === 'exclude' ? 'danger' : '') + '" data-scai="roi-mode" data-mode="exclude">🚫 วาดโซนห้ามจับ (แดง)</button>'
           + '<button type="button" class="scai-btn ' + (roiDrawMode === 'include' ? 'ok' : '') + '" data-scai="roi-mode" data-mode="include">✅ วาดโซนจับเฉพาะ (เขียว)</button>'
           + '<button type="button" class="scai-btn" data-scai="roi-close-poly"' + (roiDraftPts.length < 3 ? ' disabled' : '') + '>✓ ปิดกรอบ (' + roiDraftPts.length + ' จุด)</button>'
@@ -3187,15 +3188,16 @@
       if (openRoiBtn) openRoiBtn.addEventListener('click', async function () {
         roiModalOpen = true;
         roiDraftPts = [];
+        render();
         try {
           var rz = await fetch('/api/camera-zones', { credentials: 'same-origin' });
           if (rz.ok) {
             var jd = await rz.json();
             cameraZones = jd.zones || {};
             fpZones = Array.isArray(jd.falsePositives) ? jd.falsePositives : [];
+            if (roiModalOpen) render();
           }
         } catch (_) {}
-        render();
       });
 
       Array.prototype.forEach.call(container.querySelectorAll('[data-scai="open-storyboard"]'), function (b) {
@@ -3257,6 +3259,14 @@
       if (roiModalOpen) {
         var rSel = container.querySelector('[data-scai="roi-cam-select"]');
         if (rSel) rSel.addEventListener('change', function () { roiCamId = rSel.value; roiDraftPts = []; render(); });
+        var rSnap = container.querySelector('[data-scai="roi-snap"]');
+        if (rSnap) rSnap.addEventListener('click', function () {
+          if (!roiCamId || demoMode) return;
+          remoteCam = roiCamId;
+          remoteCamPreset = 'one';
+          sendRemoteCommand('snapshot');
+          onFlash('📸 กำลังดึงภาพจากกล้อง ' + roiCamId + ' ...');
+        });
         Array.prototype.forEach.call(container.querySelectorAll('[data-scai="roi-mode"]'), function (mb) {
           mb.addEventListener('click', function () { roiDrawMode = mb.getAttribute('data-mode'); roiDraftPts = []; render(); });
         });
@@ -3308,7 +3318,21 @@
             rctx.clearRect(0, 0, rCanvas.width, rCanvas.height);
             rctx.fillStyle = '#0f172a';
             rctx.fillRect(0, 0, rCanvas.width, rCanvas.height);
-            if (bgImg) { try { rctx.drawImage(bgImg, 0, 0, rCanvas.width, rCanvas.height); } catch (_) {} }
+            if (bgImg) {
+              try { rctx.drawImage(bgImg, 0, 0, rCanvas.width, rCanvas.height); } catch (_) {}
+            } else {
+              rctx.strokeStyle = 'rgba(148,163,184,0.22)';
+              rctx.lineWidth = 1;
+              for (var gi = 1; gi < 4; gi++) {
+                var gx = (rCanvas.width / 4) * gi, gy = (rCanvas.height / 4) * gi;
+                rctx.beginPath(); rctx.moveTo(gx, 0); rctx.lineTo(gx, rCanvas.height); rctx.stroke();
+                rctx.beginPath(); rctx.moveTo(0, gy); rctx.lineTo(rCanvas.width, gy); rctx.stroke();
+              }
+              rctx.fillStyle = '#cbd5e1';
+              rctx.font = '14px sans-serif';
+              rctx.textAlign = 'center';
+              rctx.fillText('คลิกปักจุดบนภาพนี้ (≥3 จุด) หรือกด 📸 ดึงภาพกล้องนี้', rCanvas.width / 2, rCanvas.height / 2);
+            }
             var zc = cameraZones[roiCamId] || { include: [], exclude: [] };
             var drawPolys = function (polys, stroke, fill) {
               (polys || []).forEach(function (poly) {

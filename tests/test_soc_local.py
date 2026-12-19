@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.3.0-local")
+        self.assertEqual(cn["version"], "2.3.1-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -2793,6 +2793,12 @@ class TestBrainSyncAndVault(unittest.TestCase):
                     self.assertTrue(jfp["ok"])
                     self.assertTrue(jfp["deleted"])
                     self.assertEqual(jfp["falsePositive"]["camId"], "FD-OD-2-5")
+                # Ensure web UI references CAMERAS (never undefined lowercase cameras)
+                js_path = os.path.join(base_dir, "web", "soc-cctv-ai.js")
+                with open(js_path, "r", encoding="utf-8") as jfh:
+                    js_src = jfh.read()
+                self.assertNotIn("Array.isArray(cameras)", js_src)
+                self.assertIn("Array.isArray(CAMERAS)", js_src)
             finally:
                 httpd.shutdown()
                 httpd.server_close()
