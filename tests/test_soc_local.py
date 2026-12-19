@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.3.3-local")
+        self.assertEqual(cn["version"], "2.3.4-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -2865,6 +2865,28 @@ class TestBrainSyncAndVault(unittest.TestCase):
         # 3) Live loop must reuse ThreadPoolExecutor across batches
         main_src = inspect.getsource(spa.main)
         self.assertIn("with ThreadPoolExecutor(max_workers=patrol_workers) as ex:", main_src)
+
+    def test_v234_live_patrol_fallback_and_study_preview(self):
+        import inspect
+        import os
+        spa = self._import_spa()
+
+        # 1) RTSP timeout & one-shot HW decode probe (no global lock after probe)
+        self.assertIn("probed", spa._HW_DECODE_STATE)
+        open_src = inspect.getsource(spa.open_video_capture)
+        self.assertIn("stimeout;5000000", open_src)
+        self.assertIn('_HW_DECODE_STATE["probed"] = True', open_src)
+
+        # 2) main() skips EasyOCR / PlateLocator in study mode & live has periodic patrol fallback
+        main_src = inspect.getsource(spa.main)
+        self.assertIn('MultiBackendOCR(use_gpu=use_gpu) if args.mode != "study" else None', main_src)
+        self.assertIn("elif (now_t - last_patrol_t) >= 12.0:", main_src)
+
+        # 3) run_study_loop uses open_video_capture, pushes live preview, and reuses ThreadPoolExecutor
+        study_src = inspect.getsource(spa.run_study_loop)
+        self.assertIn("open_video_capture(url, hw_decode=False)", study_src)
+        self.assertIn("maybe_push_preview(", study_src)
+        self.assertIn("with ThreadPoolExecutor(max_workers=batch_size) as ex:", study_src)
 
 
 if __name__ == "__main__":

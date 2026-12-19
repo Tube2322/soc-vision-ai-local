@@ -246,7 +246,7 @@ class MultiBackendOCR:
 # Default 18 NVR6 cameras (overridden dynamically at runtime by <data_dir>/cameras.json)
 CAMERAS = [dict(c) for c in DEFAULT_CAMERAS]
 
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000"
 
 csv_lock = threading.Lock()
 ocr_lock = threading.Lock()
@@ -277,25 +277,45 @@ def _effective_workers(requested, cap, n_cams):
 
 
 _HW_DECODE_LOCK = threading.Lock()
-_HW_DECODE_STATE = {"disabled": False}
+_HW_DECODE_STATE = {"disabled": False, "probed": False}
+
+
+def _open_ffmpeg_cap(url):
+    params = []
+    if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
+        params.extend([cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 4000])
+    if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+        params.extend([cv2.CAP_PROP_READ_TIMEOUT_MSEC, 4000])
+    if params:
+        try:
+            return cv2.VideoCapture(url, cv2.CAP_FFMPEG, params)
+        except TypeError:
+            pass
+    return cv2.VideoCapture(url, cv2.CAP_FFMPEG)
 
 
 def open_video_capture(url, hw_decode=True):
-    """Try D3D11VA hardware decode on Windows first; fall back cleanly to TCP software decode."""
+    """Try D3D11VA hardware decode on Windows once; then open RTSP streams concurrently with 5s timeout."""
     use_hw = bool(hw_decode and os.name == "nt")
-    with _HW_DECODE_LOCK:
-        if use_hw and not _HW_DECODE_STATE["disabled"]:
-            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|hwaccel;d3d11va"
-            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
-            if cap.isOpened():
-                return cap
-            try:
-                cap.release()
-            except Exception:
-                pass
-            _HW_DECODE_STATE["disabled"] = True
-        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
-        return cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+    if use_hw and not _HW_DECODE_STATE["probed"]:
+        with _HW_DECODE_LOCK:
+            if not _HW_DECODE_STATE["probed"]:
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000|hwaccel;d3d11va"
+                cap = _open_ffmpeg_cap(url)
+                if cap.isOpened():
+                    _HW_DECODE_STATE["probed"] = True
+                    return cap
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+                _HW_DECODE_STATE["disabled"] = True
+                _HW_DECODE_STATE["probed"] = True
+    if use_hw and not _HW_DECODE_STATE["disabled"]:
+        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000|hwaccel;d3d11va"
+    else:
+        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000"
+    return _open_ffmpeg_cap(url)
 AGENT_STATE = {
     "done_cams": 0,
     "total_cams": len(CAMERAS),
@@ -1845,8 +1865,8 @@ def main():
     model_path = cfg.get("yolo_model", "yolo11n.pt")
     models_dir = os.path.join(data_dir, "models")
     resolved_model_path, yolo_backend = resolve_accelerated_yolo_model(model_path, data_dir, use_gpu=use_gpu)
-    PLATE_LOCATOR = ThaiPlateLocator(models_dir, auto_download=True)
-    reader = MultiBackendOCR(use_gpu=use_gpu)
+    PLATE_LOCATOR = ThaiPlateLocator(models_dir, auto_download=True) if args.mode != "study" else None
+    reader = MultiBackendOCR(use_gpu=use_gpu) if args.mode != "study" else None
     mem_db_path = os.path.join(data_dir, "soc_vision_memory.db")
     MESH = CooperativeMesh(mem_db_path, use_deep=True, models_dir=models_dir)
     DEDUP_MEM = CaptureDedupMemory(mem_db_path)
@@ -2170,6 +2190,7 @@ def main():
             patrol_sec = 12
             cursor = 0
             last_idle_hb = 0.0
+            last_patrol_t = 0.0
             try:
                 with ThreadPoolExecutor(max_workers=patrol_workers) as ex:
                     while True:
@@ -2181,10 +2202,17 @@ def main():
                                 active_cids = [cid for cid, exp in list(pending_alerts.items()) if exp > now_t and cid in cam_by_id]
                                 for cid in active_cids[:patrol_workers]:
                                     pending_alerts.pop(cid, None)
-                            if not active_cids:
+                            if active_cids:
+                                batch = [cam_by_id[cid] for cid in active_cids[:patrol_workers]]
+                                burst_sec = 15
+                            elif (now_t - last_patrol_t) >= 12.0:
+                                batch, cursor = MESH.pick_priority_batch(selected_cams, batch_size=patrol_workers, cursor=cursor)
+                                burst_sec = 8
+                                last_patrol_t = now_t
+                            else:
                                 alert_wake.wait(timeout=2.0)
                                 alert_wake.clear()
-                                if (time.time() - last_idle_hb) >= 30.0:
+                                if (time.time() - last_idle_hb) >= 15.0:
                                     last_idle_hb = time.time()
                                     st_a = alert_listener.get_stats()
                                     send_heartbeat(
@@ -2192,8 +2220,6 @@ def main():
                                         f"⚡ โหมด Event-Driven: NVR6 เฝ้าให้แทน CPU (รับสัญญาณ {st_a['eventsReceived']} ครั้ง)",
                                     )
                                 continue
-                            batch = [cam_by_id[cid] for cid in active_cids[:patrol_workers]]
-                            burst_sec = 15
                         else:
                             batch, cursor = MESH.pick_priority_batch(selected_cams, batch_size=patrol_workers, cursor=cursor)
                             burst_sec = patrol_sec
@@ -2235,11 +2261,7 @@ def run_study_loop(selected_cams, cfg, resolved_model_path, date_str, duration_m
         url = build_rtsp_url(cfg, cam["ch"], "live", 2)
         cap = None
         try:
-            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
-            if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
-                cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 3000)
-            if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
-                cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 3000)
+            cap = open_video_capture(url, hw_decode=False)
             if not cap.isOpened():
                 with status_lock:
                     AGENT_STATE["cams_failed"] += 1
@@ -2249,7 +2271,12 @@ def run_study_loop(selected_cams, cfg, resolved_model_path, date_str, duration_m
                 return
             with status_lock:
                 AGENT_STATE["frames_processed"] += 1
+            cam_label = f"{cam['id']} (D{cam['ch']})"
             if MOTION_GATE is not None and not MOTION_GATE.has_motion(cam["id"], frame):
+                maybe_push_preview(
+                    cfg, frame, cam_label, "study", date_str, "", "", time.time(),
+                    [], [], cam_id=cam["id"], message=f"🧠 เฝ้าเรียนรู้ 24 ชม. · {cam_label}",
+                )
                 return
 
             with model_lock:
@@ -2266,6 +2293,11 @@ def run_study_loop(selected_cams, cfg, resolved_model_path, date_str, duration_m
                         cars.append((xyxy, cid))
 
             now_ts = time.time()
+            preview_cars = [(idx + 1, b) for idx, (b, _) in enumerate(cars)]
+            maybe_push_preview(
+                cfg, frame, cam_label, "study", date_str, "", "", now_ts,
+                preview_cars, persons, cam_id=cam["id"], message=f"🧠 เฝ้าเรียนรู้ 24 ชม. · {cam_label}",
+            )
             hr = datetime.fromtimestamp(now_ts).hour
             if ROLE_LEARNER is not None and (cars or persons):
                 fw_s = max(1.0, float(frame.shape[1])) if hasattr(frame, "shape") else 1280.0
@@ -2306,41 +2338,44 @@ def run_study_loop(selected_cams, cfg, resolved_model_path, date_str, duration_m
                 except Exception:
                     pass
 
-    while True:
-        if duration_min > 0 and (time.time() * 1000.0 - start_ms) >= duration_min * 60000.0:
-            break
-        batch_size = _effective_workers(workers, 10, len(selected_cams))
-        batch = []
-        for _ in range(batch_size):
-            batch.append(selected_cams[cursor % len(selected_cams)])
-            cursor += 1
-        with ThreadPoolExecutor(max_workers=len(batch)) as ex:
+    batch_size = _effective_workers(workers, 10, len(selected_cams))
+    with ThreadPoolExecutor(max_workers=batch_size) as ex:
+        while True:
+            if duration_min > 0 and (time.time() * 1000.0 - start_ms) >= duration_min * 60000.0:
+                break
+            batch = []
+            for _ in range(batch_size):
+                batch.append(selected_cams[cursor % len(selected_cams)])
+                cursor += 1
             list(ex.map(_study_one, batch))
 
-        now_s = time.time()
-        if data_dir and ROLE_LEARNER is not None and (now_s - last_role_save) >= 120.0:
-            last_role_save = now_s
-            ROLE_LEARNER.apply_to_registry(data_dir)
-        cpu_now = CPU_GUARD.sample_cpu() if hasattr(CPU_GUARD, "sample_cpu") else 0.0
-        if now_s - last_hb >= 3.0:
-            last_hb = now_s
-            isum = INTEL_DB.get_summary() if INTEL_DB is not None else {}
-            st_stats = {
-                "motionSkipPct": MOTION_GATE.skip_pct() if MOTION_GATE is not None else 0.0,
-                "learnedLinks": int(isum.get("learnedLinks") or 0),
-                "reportsCount": int(isum.get("reportsCount") or 0),
-                "baselineCells": int(isum.get("baselineCells") or 0),
-                "activePersons": len(PERSON_MESH.get_active_journeys(20)) if PERSON_MESH is not None else 0,
-                "cpuPct": round(float(cpu_now or 0.0), 1),
-            }
-            with status_lock:
-                AGENT_STATE["study_stats"] = st_stats
-                AGENT_STATE["cpu_pct"] = st_stats["cpuPct"]
-            send_heartbeat(
-                cfg, "running", "study", date_str, "", "", cam_desc,
-                f"🧠 เฝ้าเรียนรู้ 24 ชม. · ประหยัด CPU {st_stats['motionSkipPct']}% · เส้นทางกล้อง {st_stats['learnedLinks']} เส้น · รายงาน {st_stats['reportsCount']} ข้อความ",
-            )
-        time.sleep(1.5 if cpu_now > 75.0 else 0.3)
+            now_s = time.time()
+            if data_dir and ROLE_LEARNER is not None and (now_s - last_role_save) >= 120.0:
+                last_role_save = now_s
+                ROLE_LEARNER.apply_to_registry(data_dir)
+            cpu_now = CPU_GUARD.sample_cpu() if hasattr(CPU_GUARD, "sample_cpu") else 0.0
+            if now_s - last_hb >= 3.0:
+                last_hb = now_s
+                isum = INTEL_DB.get_summary() if INTEL_DB is not None else {}
+                st_stats = {
+                    "motionSkipPct": MOTION_GATE.skip_pct() if MOTION_GATE is not None else 0.0,
+                    "learnedLinks": int(isum.get("learnedLinks") or 0),
+                    "reportsCount": int(isum.get("reportsCount") or 0),
+                    "baselineCells": int(isum.get("baselineCells") or 0),
+                    "activePersons": len(PERSON_MESH.get_active_journeys(20)) if PERSON_MESH is not None else 0,
+                    "cpuPct": round(float(cpu_now or 0.0), 1),
+                }
+                with status_lock:
+                    AGENT_STATE["study_stats"] = st_stats
+                    AGENT_STATE["cpu_pct"] = st_stats["cpuPct"]
+                    f_proc = int(AGENT_STATE["frames_processed"])
+                hb_msg = (
+                    "⚠️ ยังเปิดภาพจาก NVR6 ไม่ได้ (0 เฟรม) — ตรวจรหัสผ่าน/สาย LAN"
+                    if f_proc == 0
+                    else f"🧠 เฝ้าเรียนรู้ 24 ชม. · ประหยัด CPU {st_stats['motionSkipPct']}% · เส้นทางกล้อง {st_stats['learnedLinks']} เส้น · รายงาน {st_stats['reportsCount']} ข้อความ"
+                )
+                send_heartbeat(cfg, "running", "study", date_str, "", "", cam_desc, hb_msg)
+            time.sleep(1.5 if cpu_now > 75.0 else 0.3)
 
     if duration_min > 0:
         send_heartbeat(cfg, "done", "study", date_str, "", "", cam_desc, f"จบโหมดเฝ้าเรียนรู้ครบ {duration_min} นาทีแล้ว")
