@@ -17,8 +17,15 @@ import threading
 import time
 from urllib import request as urlreq
 
-import cv2
-import numpy as np
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 # Free open-source ONNX models (auto-cached into data/models/ when online; graceful offline fallback)
 THAI_PLATE_ONNX_URL = "https://huggingface.co/imsobluu/thai-plate-detector/resolve/main/plate-320-int8.onnx"

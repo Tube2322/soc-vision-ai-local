@@ -80,6 +80,32 @@ def is_newer_version(remote_ver, current_ver):
     return rv != cv
 
 
+_FORBIDDEN_DIRS = frozenset({"data", "dist", "models", "__pycache__", "tests", ".git"})
+_FORBIDDEN_FILES = frozenset({"config.json", ".session_secret"})
+_SAFE_ROOT_EXTS = (".py", ".bat", ".md")
+_SAFE_WEB_EXTS = (".html", ".js", ".css", ".png", ".svg", ".ico")
+
+
+def _is_safe_updatable_member(rel):
+    if not rel or rel.startswith(".") or ".." in rel.split("/"):
+        return False
+    low = rel.lower()
+    if low in _FORBIDDEN_FILES:
+        return False
+    parts = low.split("/")
+    if any(p in _FORBIDDEN_DIRS for p in parts[:-1]):
+        return False
+    if low.endswith((".db", ".db-wal", ".db-shm", ".pt", ".onnx", ".exe", ".zip")):
+        return False
+    if rel in UPDATABLE_FILES:
+        return True
+    if len(parts) == 1 and low.endswith(_SAFE_ROOT_EXTS):
+        return True
+    if len(parts) == 2 and parts[0] == "web" and low.endswith(_SAFE_WEB_EXTS):
+        return True
+    return False
+
+
 def _safe_normalize_zip_members(zf):
     raw_entries = []
     for info in zf.infolist():
@@ -125,7 +151,7 @@ def apply_update_zip_bytes(zip_bytes, base_dir):
         matched = []
         skipped = []
         for info, rel in entries:
-            if rel in UPDATABLE_FILES:
+            if _is_safe_updatable_member(rel):
                 matched.append((info, rel))
             else:
                 skipped.append(rel)

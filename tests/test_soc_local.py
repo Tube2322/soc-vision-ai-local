@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "1.8.1-local")
+        self.assertEqual(cn["version"], "1.8.2-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -1743,6 +1743,41 @@ class TestBrainSyncAndVault(unittest.TestCase):
                 ctx_ctrl.shutdown()
                 srv_cam.server_close()
                 srv_ctrl.server_close()
+
+    def test_server_imports_without_cv2_or_numpy(self):
+        import subprocess as _sp
+        import sys as _sys
+
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = (
+            "import sys; sys.path.insert(0, " + repr(root_dir) + "); "
+            "sys.modules['cv2']=None; sys.modules['numpy']=None; "
+            "import server; "
+            "assert server.IntelligenceDB is not None; "
+            "assert server.VehicleMemoryDB is not None"
+        )
+        proc = _sp.run([_sys.executable, "-c", code], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+    def test_updater_allows_future_root_py_and_blocks_secrets(self):
+        import io as _io
+        import zipfile as _zf
+        from updater import apply_update_zip_bytes
+
+        buf = _io.BytesIO()
+        with _zf.ZipFile(buf, "w") as z:
+            z.writestr("server.py", "# core\n")
+            z.writestr("new_future_module.py", "# future\n")
+            z.writestr("config.json", '{"nvr_pass":"LEAK"}')
+            z.writestr("data/soc_vision_local.db", b"BAD_DB")
+            z.writestr("evil.exe", b"MZ")
+        with tempfile.TemporaryDirectory() as td:
+            res = apply_update_zip_bytes(buf.getvalue(), td)
+            self.assertIn("new_future_module.py", res["updatedFiles"])
+            self.assertTrue(os.path.isfile(os.path.join(td, "new_future_module.py")))
+            self.assertFalse(os.path.exists(os.path.join(td, "config.json")))
+            self.assertFalse(os.path.exists(os.path.join(td, "data", "soc_vision_local.db")))
+            self.assertFalse(os.path.exists(os.path.join(td, "evil.exe")))
 
 
 if __name__ == "__main__":

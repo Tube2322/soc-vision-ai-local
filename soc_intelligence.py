@@ -7,6 +7,7 @@ Provides:
   - PersonRelayMesh: cross-camera person relay (car exit -> doorway -> hallway/room)
 """
 import json
+import math
 import os
 import re
 import sqlite3
@@ -14,32 +15,59 @@ import threading
 import time
 from datetime import datetime
 
-import cv2
-import numpy as np
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 
 def _cosine_sim(v1, v2):
     if not v1 or not v2 or len(v1) != len(v2):
         return 0.0
-    a = np.asarray(v1, dtype=np.float32)
-    b = np.asarray(v2, dtype=np.float32)
-    na = float(np.linalg.norm(a))
-    nb = float(np.linalg.norm(b))
-    if na <= 1e-8 or nb <= 1e-8:
+    if np is not None:
+        a = np.asarray(v1, dtype=np.float32)
+        b = np.asarray(v2, dtype=np.float32)
+        na = float(np.linalg.norm(a))
+        nb = float(np.linalg.norm(b))
+        if na <= 1e-8 or nb <= 1e-8:
+            return 0.0
+        return max(0.0, min(1.0, float(np.dot(a, b) / (na * nb))))
+    dot = 0.0
+    na2 = 0.0
+    nb2 = 0.0
+    for x, y in zip(v1, v2):
+        fx = float(x)
+        fy = float(y)
+        dot += fx * fy
+        na2 += fx * fx
+        nb2 += fy * fy
+    denom = math.sqrt(na2) * math.sqrt(nb2)
+    if denom <= 1e-8:
         return 0.0
-    return max(0.0, min(1.0, float(np.dot(a, b) / (na * nb))))
+    return max(0.0, min(1.0, dot / denom))
 
 
 def _ema_vec(old_v, new_v, alpha=0.25):
     if not old_v or len(old_v) != len(new_v):
         return [round(float(x), 4) for x in new_v]
-    a = np.asarray(old_v, dtype=np.float32)
-    b = np.asarray(new_v, dtype=np.float32)
-    m = (1.0 - alpha) * a + alpha * b
-    n = float(np.linalg.norm(m))
+    if np is not None:
+        a = np.asarray(old_v, dtype=np.float32)
+        b = np.asarray(new_v, dtype=np.float32)
+        m = (1.0 - alpha) * a + alpha * b
+        n = float(np.linalg.norm(m))
+        if n > 1e-8:
+            m = m / n
+        return [round(float(x), 4) for x in m.tolist()]
+    m_list = [(1.0 - alpha) * float(a) + alpha * float(b) for a, b in zip(old_v, new_v)]
+    n = math.sqrt(sum(x * x for x in m_list))
     if n > 1e-8:
-        m = m / n
-    return [round(float(x), 4) for x in m.tolist()]
+        m_list = [x / n for x in m_list]
+    return [round(float(x), 4) for x in m_list]
 
 
 def _norm_outfit(outfit):
@@ -60,6 +88,8 @@ class MotionGate:
         self.frames_skipped = 0
 
     def has_motion(self, cam_id, frame_bgr):
+        if cv2 is None or np is None:
+            return True
         if frame_bgr is None or not hasattr(frame_bgr, "size") or frame_bgr.size == 0:
             return False
         small = cv2.resize(frame_bgr, (self.width, self.height), interpolation=cv2.INTER_AREA)
@@ -111,6 +141,8 @@ class PersonReIDEmbedder:
         return vec
 
     def embed(self, crop_bgr):
+        if cv2 is None or np is None:
+            return None, self.backend_name
         if crop_bgr is None or not hasattr(crop_bgr, "shape") or crop_bgr.size == 0:
             return None, self.backend_name
         h, w = crop_bgr.shape[:2]

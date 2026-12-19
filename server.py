@@ -25,9 +25,22 @@ from urllib.request import Request as UrlRequest, urlopen as url_open
 
 from config_manager import APP_VERSION, ConfigManager, get_lan_ips
 from local_store import LocalStore, clean_cameras, clean_str, sanitize_date, sanitize_id
-from nvr_cameras import discover_and_classify_all_cameras, load_camera_registry, save_camera_registry
-from soc_intelligence import IntelligenceDB
-from soc_vision_reid import VehicleMemoryDB
+try:
+    from nvr_cameras import discover_and_classify_all_cameras, load_camera_registry, save_camera_registry
+except ImportError:
+    discover_and_classify_all_cameras = None
+    load_camera_registry = lambda _data_dir: []
+    save_camera_registry = lambda _data_dir, cams: list(cams or [])
+
+try:
+    from soc_intelligence import IntelligenceDB
+except ImportError:
+    IntelligenceDB = None
+
+try:
+    from soc_vision_reid import VehicleMemoryDB
+except ImportError:
+    VehicleMemoryDB = None
 from tunnel_manager import TunnelManager
 from updater import (
     MAX_ZIP_BYTES,
