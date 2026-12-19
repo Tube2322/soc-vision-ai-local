@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "1.8.2-local")
+        self.assertEqual(cn["version"], "1.8.3-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -1778,6 +1778,45 @@ class TestBrainSyncAndVault(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(td, "config.json")))
             self.assertFalse(os.path.exists(os.path.join(td, "data", "soc_vision_local.db")))
             self.assertFalse(os.path.exists(os.path.join(td, "evil.exe")))
+
+    def test_index_html_inline_script_has_no_unguarded_missing_ids(self):
+        import re as _re
+        import subprocess as _sp
+
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        html_path = os.path.join(root_dir, "web", "index.html")
+        with open(html_path, "r", encoding="utf-8") as f:
+            html = f.read()
+
+        scripts = _re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html, flags=_re.DOTALL | _re.IGNORECASE)
+        inline_js = "\n".join(s for s in scripts if s.strip())
+        self.assertTrue(inline_js)
+        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+            tf.write(inline_js)
+            tmp_js = tf.name
+        try:
+            proc = _sp.run(["node", "--check", tmp_js], capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+        finally:
+            try:
+                os.remove(tmp_js)
+            except OSError:
+                pass
+
+        html_ids = set(_re.findall(r'\bid=["\']([^"\']+)["\']', html))
+        for var_name, elem_id in _re.findall(r"var\s+(\w+)\s*=\s*document\.getElementById\(['\"]([^'\"]+)['\"]\)", inline_js):
+            if elem_id not in html_ids:
+                # Must never call unguarded var.addEventListener( at top-level
+                for line in inline_js.splitlines():
+                    if _re.match(rf"^\s*{_re.escape(var_name)}\.addEventListener\(", line):
+                        # Verify line is inside an `if (var_name)` guard
+                        idx = inline_js.index(line)
+                        preceding = inline_js[max(0, idx - 80):idx]
+                        self.assertRegex(
+                            preceding,
+                            rf"if\s*\(\s*{_re.escape(var_name)}\s*\)",
+                            msg=f"Unguarded {var_name}.addEventListener for missing #{elem_id}",
+                        )
 
 
 if __name__ == "__main__":

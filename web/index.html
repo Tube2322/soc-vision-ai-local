@@ -279,7 +279,7 @@
       function applyStationIdentity(authInfo) {
         var mode = detectRemoteConsole();
         var hostLabel = (authInfo && authInfo.host) ? authInfo.host : 'เครื่องกล้อง';
-        var ver = (authInfo && authInfo.version) ? authInfo.version : '1.8.0-local';
+        var ver = (authInfo && authInfo.version) ? authInfo.version : '1.8.3-local';
         document.body.classList.toggle('is-remote-console', mode.isRemote);
         setFavicon(mode.isRemote);
         if (mode.isRemote) {
@@ -376,28 +376,30 @@
         });
       }
 
-      pinForm.addEventListener('submit', async function (e) {
-        e.preventDefault();
-        pinErr.textContent = '';
-        try {
-          var res = await fetch('/api/auth', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'login', pin: pinInput.value })
-          });
-          var data = await res.json().catch(function () { return null; });
-          if (!res.ok || !data || !data.ok) {
-            pinErr.textContent = (data && data.error) || 'รหัส PIN ไม่ถูกต้อง';
-            return;
+      if (pinForm) {
+        pinForm.addEventListener('submit', async function (e) {
+          e.preventDefault();
+          if (pinErr) pinErr.textContent = '';
+          try {
+            var res = await fetch('/api/auth', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'login', pin: pinInput ? pinInput.value : '' })
+            });
+            var data = await res.json().catch(function () { return null; });
+            if (!res.ok || !data || !data.ok) {
+              if (pinErr) pinErr.textContent = (data && data.error) || 'รหัส PIN ไม่ถูกต้อง';
+              return;
+            }
+            setToken(data.token || '');
+            if (pinOverlay) pinOverlay.classList.remove('open');
+            showFlash('✓ ปลดล็อกเข้าใช้งานแล้ว');
+            boot();
+          } catch (err) {
+            if (pinErr) pinErr.textContent = 'เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ';
           }
-          setToken(data.token || '');
-          pinOverlay.classList.remove('open');
-          showFlash('✓ ปลดล็อกเข้าใช้งานแล้ว');
-          boot();
-        } catch (err) {
-          pinErr.textContent = 'เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ';
-        }
-      });
+        });
+      }
 
       async function boot() {
         try {
@@ -411,7 +413,7 @@
             showPinOverlay();
             return;
           }
-          pinOverlay.classList.remove('open');
+          if (pinOverlay) pinOverlay.classList.remove('open');
           mountApp(info);
         } catch (_) {
           mountApp({});
