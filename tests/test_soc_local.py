@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "1.8.3-local")
+        self.assertEqual(cn["version"], "1.8.4-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -1523,6 +1523,61 @@ class TestNvrCameraDiscoveryAndAngle(unittest.TestCase):
                 srv.shutdown()
                 ctx.shutdown()
                 srv.server_close()
+
+    def test_sanitize_collapses_spaces_and_hyphens(self):
+        from nvr_cameras import infer_zone_from_name, sanitize_cam_id
+
+        cid = sanitize_cam_id("FD-OD- 2-1", 10)
+        self.assertEqual(cid, "FD-OD-2-1")
+        self.assertIn("2", infer_zone_from_name(cid, 10))
+
+    def test_discover_filters_ghost_channels_and_preserves_on_total_failure(self):
+        from unittest import mock
+        import nvr_cameras
+
+        cams_64 = [
+            {"id": f"FD-OD-{i}", "ch": i, "role": "hybrid", "zone": f"Z{i}", "enabled": True}
+            if i <= 37
+            else {"id": f"NVR6-D{i}", "ch": i, "role": "hybrid", "zone": f"NVR6 ช่อง D{i}", "enabled": True}
+            for i in range(1, 65)
+        ]
+        cfg = {"nvr_ip": "192.168.25.205", "rtsp_port": 554, "nvr_user": "admin", "nvr_pass": "secret"}
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(nvr_cameras, "discover_nvr_cameras", return_value=(cams_64, "isapi_proxy")),
+                mock.patch.object(
+                    nvr_cameras,
+                    "_grab_rtsp_frame",
+                    side_effect=lambda *args, **kwargs: (object() if args[4] <= 37 else None),
+                ),
+                mock.patch.object(
+                    nvr_cameras,
+                    "classify_camera_angle",
+                    return_value={"role": "park", "label": "ลานจอด", "roleSource": "auto", "angleNote": ""},
+                ),
+            ):
+                res = nvr_cameras.discover_and_classify_all_cameras(cfg, td, max_channels=64)
+
+            self.assertEqual(res["total"], 37)
+            self.assertEqual(res["droppedOffline"], 27)
+            saved = nvr_cameras.load_camera_registry(td)
+            self.assertEqual([c["ch"] for c in saved], list(range(1, 38)))
+
+            # Safety fallback: if 0 channels return a frame, do not wipe registry to 0
+            with (
+                mock.patch.object(nvr_cameras, "discover_nvr_cameras", return_value=(cams_64[:5], "isapi_proxy")),
+                mock.patch.object(nvr_cameras, "_grab_rtsp_frame", return_value=None),
+                mock.patch.object(
+                    nvr_cameras,
+                    "classify_camera_angle",
+                    return_value={"role": "park", "label": "ลานจอด", "roleSource": "auto", "angleNote": ""},
+                ),
+            ):
+                res_empty = nvr_cameras.discover_and_classify_all_cameras(cfg, td, max_channels=64)
+
+            self.assertEqual(res_empty["total"], 5)
+            self.assertEqual(res_empty["droppedOffline"], 0)
 
 
 class TestIntelligenceAndPersonRelay(unittest.TestCase):

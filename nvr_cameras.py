@@ -65,7 +65,8 @@ def sanitize_cam_id(raw_name, ch):
             return KNOWN_BY_CH[ch_i]["id"]
         return f"NVR6-D{ch_i}"
     cleaned = re.sub(r"\s+", "-", name)
-    cleaned = re.sub(r"[^A-Za-z0-9_.\-]", "", cleaned).strip("-_.")[:32].upper()
+    cleaned = re.sub(r"[^A-Za-z0-9_.\-]", "", cleaned)
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-_.")[:32].upper()
     if not cleaned:
         if ch_i in KNOWN_BY_CH:
             return KNOWN_BY_CH[ch_i]["id"]
@@ -285,7 +286,7 @@ def discover_nvr_cameras(nvr_ip, nvr_user, nvr_pass, rtsp_port=554, max_channels
     channels, src = discover_nvr_channels_isapi(nvr_ip, nvr_user, nvr_pass)
     if not channels:
         channels = discover_nvr_channels_rtsp(
-            nvr_ip, rtsp_port, nvr_user, nvr_pass, max_channels=min(32, max_channels)
+            nvr_ip, rtsp_port, nvr_user, nvr_pass, max_channels=max_channels
         )
         src = "rtsp_probe" if channels else src
 
@@ -496,10 +497,11 @@ def discover_and_classify_all_cameras(cfg, data_dir, max_channels=64, progress_c
     def _classify_one(cam):
         ch_i = cam["ch"]
         if not cam.get("enabled", True):
-            return cam
+            return cam, False
         frame = None
         if nvr_pass:
             frame = _grab_rtsp_frame(nvr_ip, rtsp_port, nvr_user, nvr_pass, ch_i)
+        has_frame = frame is not None
         with yolo_lock:
             res = classify_camera_angle(
                 frame,
@@ -516,10 +518,19 @@ def discover_and_classify_all_cameras(cfg, data_dir, max_channels=64, progress_c
         with done_lock:
             done[0] += 1
             _prog(f"วิเคราะห์มุมกล้องแล้ว {done[0]}/{total} ({updated['id']} → {updated['label']})")
-        return updated
+        return updated, has_frame
 
     with ThreadPoolExecutor(max_workers=4) as ex:
-        classified = list(ex.map(_classify_one, cams))
+        results = list(ex.map(_classify_one, cams))
+
+    dropped_offline = 0
+    if nvr_pass and any(hf for _, hf in results):
+        classified = [c for c, hf in results if hf]
+        dropped_offline = len(results) - len(classified)
+        _prog(f"คัดกรองเหลือ {len(classified)} กล้องที่มีภาพจริง (ตัดช่องว่าง/ออฟไลน์ {dropped_offline} ช่อง)")
+    else:
+        enabled_only = [c for c, _ in results if c.get("enabled", True)]
+        classified = enabled_only if enabled_only else [c for c, _ in results]
 
     saved = save_camera_registry(data_dir, classified)
     by_role = {"plate": 0, "hybrid": 0, "park": 0, "person": 0}
@@ -530,6 +541,7 @@ def discover_and_classify_all_cameras(cfg, data_dir, max_channels=64, progress_c
         "ok": True,
         "cameras": saved,
         "total": len(saved),
+        "droppedOffline": dropped_offline,
         "byRole": by_role,
         "source": source,
     }
