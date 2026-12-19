@@ -18,7 +18,10 @@ import sys
 import tempfile
 import threading
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
+
+warnings.filterwarnings("ignore", message=".*pin_memory.*")
 from datetime import datetime, timedelta
 from urllib.parse import quote
 
@@ -70,6 +73,7 @@ from soc_vision_reid import (
 
 PLATE_LOCATOR = None
 _THREAD_YOLO = threading.local()
+_YOLO_INIT_LOCK = threading.Lock()
 
 
 def _get_thread_yolo(model_path):
@@ -80,7 +84,8 @@ def _get_thread_yolo(model_path):
         _THREAD_YOLO.models = cache
     m = cache.get(model_path)
     if m is None:
-        m = YOLO(model_path, task="detect")
+        with _YOLO_INIT_LOCK:
+            m = YOLO(model_path, task="detect")
         cache[model_path] = m
     else:
         m.predictor = None
@@ -1016,7 +1021,7 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
             car_tracks, _z_car_drop = filter_boxes_by_zones(car_tracks, fw, fh, _cam_zones, _fp_zones, kind="car")
             person_tracks, _z_per_drop = filter_boxes_by_zones(person_tracks, fw, fh, _cam_zones, _fp_zones, kind="person")
             _roi_ignored += _z_car_drop + _z_per_drop
-            persons = [(tid, box) for tid, box in person_tracks]
+            persons = [box for _, box in person_tracks]
         _pre_cart = len(car_tracks)
         car_tracks = [(tid, box, cid) for tid, box, cid in car_tracks if not is_likely_golf_cart(box, fw, fh, cls_id=cid)]
         _parked_ignored += _roi_ignored + (_pre_cart - len(car_tracks))
@@ -2166,32 +2171,34 @@ def main():
             cursor = 0
             last_idle_hb = 0.0
             try:
-                while True:
-                    if AGENT_STATE["duration_min"] > 0 and (time.time() * 1000.0 - AGENT_STATE["started_at"]) >= AGENT_STATE["duration_min"] * 60000.0:
-                        break
-                    now_t = time.time()
-                    if alert_listener is not None and alert_listener.connected:
-                        with pending_lock:
-                            active_cids = [cid for cid, exp in list(pending_alerts.items()) if exp > now_t and cid in cam_by_id]
-                            for cid in active_cids[:patrol_workers]:
-                                pending_alerts.pop(cid, None)
-                        if not active_cids:
-                            alert_wake.wait(timeout=2.0)
-                            alert_wake.clear()
-                            if (time.time() - last_idle_hb) >= 30.0:
-                                last_idle_hb = time.time()
-                                st_a = alert_listener.get_stats()
-                                send_heartbeat(
-                                    cfg, "running", "live", args.date, "", "", cam_desc,
-                                    f"⚡ โหมด Event-Driven: NVR6 เฝ้าให้แทน CPU (รับสัญญาณ {st_a['eventsReceived']} ครั้ง)",
-                                )
+                with ThreadPoolExecutor(max_workers=patrol_workers) as ex:
+                    while True:
+                        if AGENT_STATE["duration_min"] > 0 and (time.time() * 1000.0 - AGENT_STATE["started_at"]) >= AGENT_STATE["duration_min"] * 60000.0:
+                            break
+                        now_t = time.time()
+                        if alert_listener is not None and alert_listener.connected:
+                            with pending_lock:
+                                active_cids = [cid for cid, exp in list(pending_alerts.items()) if exp > now_t and cid in cam_by_id]
+                                for cid in active_cids[:patrol_workers]:
+                                    pending_alerts.pop(cid, None)
+                            if not active_cids:
+                                alert_wake.wait(timeout=2.0)
+                                alert_wake.clear()
+                                if (time.time() - last_idle_hb) >= 30.0:
+                                    last_idle_hb = time.time()
+                                    st_a = alert_listener.get_stats()
+                                    send_heartbeat(
+                                        cfg, "running", "live", args.date, "", "", cam_desc,
+                                        f"⚡ โหมด Event-Driven: NVR6 เฝ้าให้แทน CPU (รับสัญญาณ {st_a['eventsReceived']} ครั้ง)",
+                                    )
+                                continue
+                            batch = [cam_by_id[cid] for cid in active_cids[:patrol_workers]]
+                            burst_sec = 15
+                        else:
+                            batch, cursor = MESH.pick_priority_batch(selected_cams, batch_size=patrol_workers, cursor=cursor)
+                            burst_sec = patrol_sec
+                        if not batch:
                             continue
-                        batch = [cam_by_id[cid] for cid in active_cids[:patrol_workers]]
-                        burst_sec = 15
-                    else:
-                        batch, cursor = MESH.pick_priority_batch(selected_cams, batch_size=patrol_workers, cursor=cursor)
-                        burst_sec = patrol_sec
-                    with ThreadPoolExecutor(max_workers=len(batch)) as ex:
                         futs = [ex.submit(process_camera, cam, cfg, resolved_model_path, reader, "live", args.date, None, None, out_dir, "", "", burst_sec, False, args.mission, args.target_plate, args.target_color, args.speed_mode, None, None, None, None, None, False) for cam in batch]
                         for f in futs:
                             f.result()

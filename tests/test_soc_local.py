@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.3.2-local")
+        self.assertEqual(cn["version"], "2.3.3-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -2833,6 +2833,38 @@ class TestBrainSyncAndVault(unittest.TestCase):
         )
         self.assertFalse(ok_grd)
         self.assertEqual(code_grd, "not_near_car")
+
+    def test_v233_roi_persons_format_and_error_extraction(self):
+        import inspect
+        import sys
+        import tempfile
+        import numpy as np
+        import server
+        import soc_vision_reid as svr
+        spa = self._import_spa()
+
+        # 1) After ROI filtering, `persons` must hold raw boxes (not (tid, box) tuples) for draw_live_overlay
+        src = inspect.getsource(spa.process_camera)
+        self.assertIn("persons = [box for _, box in person_tracks]", src)
+        self.assertNotIn("persons = [(tid, box) for tid, box in person_tracks]", src)
+        raw_tracks = [(7, (100, 120, 160, 260))]
+        filtered, _ = svr.filter_boxes_by_zones(raw_tracks, 640, 360, None, [], kind="person")
+        persons = [box for _, box in filtered]
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        rendered = spa.annotate_preview(frame, "FD-OD-4-6", "live", 100.0, [], persons)
+        self.assertTrue(rendered.startswith("data:image/jpeg;base64,"))
+
+        # 2) _run_subprocess must keep real exception line instead of trailing warning line
+        with tempfile.TemporaryDirectory() as td:
+            runner = server.JobController(td, td, None, None, 0, "k")
+            code = "print('ValueError: boom'); print('  super().__init__(loader)'); raise SystemExit(1)"
+            rc, msg = runner._run_subprocess([sys.executable, "-c", code])
+            self.assertEqual(rc, 1)
+            self.assertEqual(msg, "ValueError: boom")
+
+        # 3) Live loop must reuse ThreadPoolExecutor across batches
+        main_src = inspect.getsource(spa.main)
+        self.assertIn("with ThreadPoolExecutor(max_workers=patrol_workers) as ex:", main_src)
 
 
 if __name__ == "__main__":

@@ -635,17 +635,20 @@ class JobController:
         with self._lock:
             self._proc = proc
         last_line = ""
+        err_line = ""
         if proc.stdout:
             for line in proc.stdout:
                 s = line.rstrip()
                 if s:
                     last_line = s
+                    if re.search(r"([A-Za-z_]+(?:Error|Exception):|^\[ERR\])", s):
+                        err_line = s
                     self.log(s)
         rc = proc.wait()
         with self._lock:
             if self._proc is proc:
                 self._proc = None
-        return rc, last_line
+        return rc, ((err_line or last_line) if rc != 0 else last_line)
 
     def _ensure_ai_env(self, cmd_id=""):
         py_exe = find_compatible_python()
