@@ -377,7 +377,8 @@ def norm_plate(raw):
     return re.sub(r"[^0-9\u0E00-\u0E7FA-Za-z]", "", str(raw or "").upper())
 
 
-MAIN_ENTRANCE_CAMS = {"FD-OD-5-8", "FD-OD-5-7"}
+MAIN_ENTRANCE_CAMS = {"FD-OD-4-6", "FD-OD-1-1"}
+OUTSIDE_ROAD_CAMS = {"FD-OD-5-8", "FD-OD-6-2"}
 EXIT_CAMS = {"FD-OD-6-2", "FD-OD-5-3"}
 
 

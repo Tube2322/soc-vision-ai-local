@@ -31,6 +31,7 @@ from nvr_cameras import (
     CameraRoleLearner,
     DEFAULT_CAMERAS,
     NvrAlertStreamListener,
+    OUTSIDE_ROAD_CAMS,
     PINNED_ENTRANCE_CAMS,
     download_nvr_clip,
     filter_cams_with_motion,
@@ -709,6 +710,22 @@ def match_recent_plate(ev_ts, window_sec=240):
         return best
 
 
+def _select_detect_classes(mission, cam_role, active_cars, sim_ts):
+    """Vehicle-First -> Parked Door Watch Box: skip person detection until a car has stopped 2-45s."""
+    if mission == "person_only":
+        return [0]
+    if mission == "plate_only":
+        return [2, 5, 7]
+    if cam_role in ("park", "hybrid") and any(
+        st.get("saved_car")
+        and (not st.get("saved_person"))
+        and 2.0 <= (sim_ts - float(st.get("stopped_since", sim_ts))) <= 45.0
+        for st in (active_cars or {}).values()
+    ):
+        return [0, 2, 5, 7]
+    return [2, 5, 7]
+
+
 def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, out_dir, start_t="", end_t="", max_sec=0, count_done=True, mission="plate_person", target_plate="", target_color="", speed_mode="auto", hunt_queue=None, hunt_task=None, stop_event=None, sync_clock=None, audit_tracker=None, save_images=None, force_main_stream=False, entrance_confirmer=None, on_confirmed_entry=None):
     if isinstance(model, str):
         model = _get_thread_yolo(model)
@@ -974,7 +991,8 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
         else:
             t_inf0 = time.perf_counter()
             imgsz = 480 if stream_code == 2 else 640
-            res = model.track(frame, persist=True, classes=[0, 2, 5, 7], conf=0.28, imgsz=imgsz, verbose=False)[0]
+            det_classes = _select_detect_classes(mission, cam["role"], active_cars, sim_ts)
+            res = model.track(frame, persist=True, classes=det_classes, conf=0.28, imgsz=imgsz, verbose=False)[0]
             infer_ms = (time.perf_counter() - t_inf0) * 1000.0
             cpu_info = CPU_GUARD.recommend_max_speed(infer_ms=infer_ms)
             speed_ctrl.set_speed_cap(cpu_info["maxSpeed"])
@@ -1071,40 +1089,8 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
             current_speed=obs["speed"], speed_mode=speed_ctrl.mode,
             ai_reason=obs["reason"], ai_decision=ai_dec_payload,
         )
-        if mode == "playback" and obs["rewindToTs"] is not None and start_dt:
-            start_floor = start_dt.timestamp()
-            if sim_ts > (start_floor + 3.0):
-                _reopen_playback(datetime.fromtimestamp(max(start_floor, float(obs["rewindToTs"]))))
-
-        # Multi-car burst rewind on entry/plate cameras: stay strictly within [start_dt, end_dt]
-        if mode == "playback" and start_dt and cam["role"] in ("plate", "hybrid") and len(car_tracks) >= 2:
-            start_floor = start_dt.timestamp()
-            if burst_first_ts is None:
-                burst_first_ts = sim_ts
-            unplated = sum(1 for ctid, _, _ in car_tracks if not active_cars.get(ctid, {}).get("plate"))
-            if unplated >= 1 and sim_ts > (start_floor + 3.0) and (sim_ts - burst_first_ts) >= 2.5 and (sim_ts - last_burst_rewind_ts) >= 25.0:
-                last_burst_rewind_ts = sim_ts
-                burst_first_ts = None
-                rewind_target = max(start_floor, sim_ts - 6.0)
-                if _reopen_playback(datetime.fromtimestamp(rewind_target)):
-                    b_dec = {
-                        "time": datetime.fromtimestamp(sim_ts).strftime("%H:%M:%S"),
-                        "cam": cam_label, "camId": cam["id"],
-                        "prevSpeed": obs["speed"], "speed": 1,
-                        "cars": len(car_tracks), "persons": len(person_tracks),
-                        "action": "multi_car_rewind",
-                        "reason": f"🚗🚗 พบรถเข้าพร้อมกัน {len(car_tracks)} คัน (ยังอ่านป้ายไม่ครบ {unplated} คัน) → ย้อน 6 วิ เก็บทีละคัน",
-                    }
-                    maybe_push_preview(
-                        cfg, frame, cam_label, mode, date_str, start_t, end_t, sim_ts,
-                        cars, persons, plates_by_tid=plates_by_tid, force=True,
-                        message=b_dec["reason"], car_labels_by_tid=car_labels_by_tid,
-                        cam_id=cam["id"], current_speed=1, speed_mode=speed_ctrl.mode,
-                        ai_reason=b_dec["reason"], ai_decision=b_dec,
-                    )
-                    continue
-        else:
-            burst_first_ts = None
+        # Forward-only playback: auto-rewind and multi-car rewind disabled so timeline flows smoothly.
+        burst_first_ts = None
 
         t_plate_norm = _norm_plate(target_plate)
         t_color = str(target_color or "").strip()
@@ -1438,6 +1424,16 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                     trig_msg = f"🚗 พบรถเข้าทางเข้า {cam_label} → ส่งต่อ 10 ตาไล่จับป้ายและจุดจอด"
                     send_heartbeat(cfg, "running", mode, date_str, start_t, end_t, cam_label, trig_msg)
                     print(f"[{dt_obj.strftime('%H:%M:%S')}] [TRIGGER] {trig_msg} ({st['v_type']} สี{st['v_color']})", flush=True)
+                    if on_confirmed_entry is not None:
+                        on_confirmed_entry({
+                            "plate": st.get("plate") or plate,
+                            "entryCam": cam["id"],
+                            "entryTs": sim_ts,
+                            "vehicleKey": st.get("vehicle_key", ""),
+                            "vType": st.get("v_type", v_type),
+                            "vColor": st.get("v_color", v_color),
+                            "cams": [cam["id"]],
+                        })
                     continue
 
                 if hunt_queue is not None and hunt_task is None and cam["role"] in ("plate", "hybrid"):
@@ -1512,7 +1508,7 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                             continue
 
             # 2) Strict Spawn-at-Door Person Exit + Driver Re-ID Verification (park & hybrid cams)
-            if mission == "plate_person" and cam["role"] in ("park", "hybrid") and st["saved_car"] and not st["saved_person"] and elapsed <= 45:
+            if mission == "plate_person" and cam["role"] in ("park", "hybrid") and st["saved_car"] and not st["saved_person"] and 2.0 <= stopped_sec <= 45.0:
                 exiting_pbox = None
                 exit_proof = ""
                 for ptid, pbox in person_tracks:
@@ -1858,11 +1854,16 @@ def main():
         audit_tracker = VerificationAuditTracker()
 
         if args.mission == "plate_person":
-            pinned_entrances = [c for c in selected_cams if c["id"] in PINNED_ENTRANCE_CAMS]
+            inside_cams = [c for c in selected_cams if c["id"] not in OUTSIDE_ROAD_CAMS] if len(selected_cams) > 1 else list(selected_cams)
+            pool_cams = inside_cams if inside_cams else list(selected_cams)
+            if len(pool_cams) < len(selected_cams):
+                excluded_ids = sorted(c["id"] for c in selected_cams if c["id"] in OUTSIDE_ROAD_CAMS)
+                print(f"[FILTER] แยกกล้องติดถนนนอกออกจากการไล่จับภายใน รพ.: {', '.join(excluded_ids)}", flush=True)
+            pinned_entrances = [c for c in pool_cams if c["id"] in PINNED_ENTRANCE_CAMS]
             if pinned_entrances:
                 pinned_ids = {p["id"] for p in pinned_entrances}
                 stage1 = pinned_entrances
-                stage2 = [c for c in selected_cams if c["id"] not in pinned_ids]
+                stage2 = [c for c in pool_cams if c["id"] not in pinned_ids]
                 motion_slices = search_nvr_motion_windows(
                     cfg.get("nvr_ip", ""), cfg.get("nvr_user", "admin"), cfg.get("nvr_pass", ""),
                     pinned_entrances[0]["ch"], start_dt, end_dt,
@@ -1872,10 +1873,10 @@ def main():
                     total_slices = len(slices)
                     print(f"[ISAPI-VMD] พบช่วงความเคลื่อนไหว {total_slices} ช่วงบน {pinned_entrances[0]['id']} (ข้ามช่วงถนนว่างอัตโนมัติ)", flush=True)
             else:
-                stage1 = [c for c in selected_cams if c["role"] in ("plate", "hybrid")]
-                stage2 = [c for c in selected_cams if c["role"] == "park"]
+                stage1 = [c for c in pool_cams if c["role"] in ("plate", "hybrid")]
+                stage2 = [c for c in pool_cams if c["role"] == "park"]
             if not stage1 and not stage2:
-                stage1 = list(selected_cams)
+                stage1 = list(pool_cams)
             hunt_queue = VehicleHuntQueue()
             if stage1:
                 for s_idx, (sl_s, sl_e) in enumerate(slices, start=1):
@@ -1889,8 +1890,7 @@ def main():
                     print(f"[SYNC] {s_msg}", flush=True)
                     send_heartbeat(cfg, "running", "playback", args.date, args.start, args.end, "", s_msg, ai_reason=s_msg)
 
-                    has_both_entrances = ({"FD-OD-5-8", "FD-OD-5-7"}.issubset({c["id"] for c in stage1}))
-                    pair_confirmer = EntrancePairConfirmer(("FD-OD-5-8", "FD-OD-5-7"), max_gap_sec=45.0) if has_both_entrances else None
+                    pair_confirmer = None
                     topo_w = INTEL_DB.get_outbound_weights(stage1[0]["id"]) if (INTEL_DB is not None and stage1) else None
                     instant_ex = ThreadPoolExecutor(max_workers=1) if stage2 else None
                     instant_futs = []

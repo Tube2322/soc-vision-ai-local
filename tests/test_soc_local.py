@@ -262,8 +262,8 @@ class TestCooperativeMeshAndReID(unittest.TestCase):
 
         # Graph adjacency
         self.assertEqual(cameras_connected("FD-OD-2-1", "FD-OD-2-7"), 1.0)
-        self.assertEqual(cameras_connected("FD-OD-1-1", "FD-OD-2-7"), 0.65)
-        self.assertEqual(cameras_connected("FD-OD-1-1", "FD-OD-5-5"), 0.30)
+        self.assertEqual(cameras_connected("FD-OD-1-3", "FD-OD-2-7"), 0.65)
+        self.assertEqual(cameras_connected("FD-OD-1-3", "FD-OD-5-5"), 0.30)
 
         # Synthetic car & driver crops for OpenCV HSV+LAB Re-ID
         car_crop = np.zeros((80, 120, 3), dtype=np.uint8)
@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.1.9-local")
+        self.assertEqual(cn["version"], "2.2.0-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -941,10 +941,10 @@ class TestVehicleHuntQueue(unittest.TestCase):
         self.assertEqual(tasks[1]["plate"], "กข 4521")
         self.assertTrue(tasks[1]["needsRewind"])
 
-        # Task 3 (Car 3, 10m later at Z1): Z1 park cams only, no rewind needed
+        # Task 3 (Car 3, 10m later at inside entrance FD-OD-1-1): spans route cams, no rewind needed
         self.assertEqual(tasks[2]["plate"], "ขค 9012")
         self.assertFalse(tasks[2]["needsRewind"])
-        self.assertEqual([c["id"] for c in tasks[2]["parkCams"]], ["FD-OD-1-3"])
+        self.assertEqual([c["id"] for c in tasks[2]["parkCams"]], ["FD-OD-2-5", "FD-OD-2-4", "FD-OD-1-3"])
 
         # Target plate filter
         filtered = hq.build_hunt_plan(stage2, base, base + 7200.0, target_plate="4521")
@@ -1585,7 +1585,7 @@ class TestNvrCameraDiscoveryAndAngle(unittest.TestCase):
 
         ent = classify_camera_angle(
             None,
-            cam_name="FD-OD-5-8",
+            cam_name="FD-OD-4-6",
             detections={"cars": [], "persons": [], "plate_hits": 0},
         )
         self.assertEqual(ent["role"], "plate")
@@ -1593,7 +1593,7 @@ class TestNvrCameraDiscoveryAndAngle(unittest.TestCase):
 
         kept = classify_camera_angle(
             None,
-            cam_name="FD-OD-1-1",
+            cam_name="FD-OD-2-1",
             fallback_role="plate",
             detections={"cars": [], "persons": [], "plate_hits": 0},
         )
@@ -1601,13 +1601,14 @@ class TestNvrCameraDiscoveryAndAngle(unittest.TestCase):
         self.assertEqual(kept["roleSource"], "known_map")
 
         self.assertEqual(CAMERA_ZONE_MAP.get("FD-OD-5-8"), "Z5")
-        self.assertEqual(cameras_connected("FD-OD-5-8", "FD-OD-1-3"), 0.80)
-        from nvr_cameras import PINNED_ENTRANCE_CAMS
+        self.assertEqual(cameras_connected("FD-OD-4-6", "FD-OD-1-3"), 0.80)
+        from nvr_cameras import OUTSIDE_ROAD_CAMS, PINNED_ENTRANCE_CAMS
         from soc_vision_reid import MAIN_ENTRANCE_CAMS
-        self.assertIn("FD-OD-5-7", PINNED_ENTRANCE_CAMS)
-        self.assertIn("FD-OD-5-7", MAIN_ENTRANCE_CAMS)
+        self.assertEqual(PINNED_ENTRANCE_CAMS, {"FD-OD-4-6", "FD-OD-1-1"})
+        self.assertEqual(MAIN_ENTRANCE_CAMS, {"FD-OD-4-6", "FD-OD-1-1"})
+        self.assertEqual(OUTSIDE_ROAD_CAMS, {"FD-OD-5-8", "FD-OD-6-2"})
         self.assertEqual(CAMERA_ZONE_MAP.get("FD-OD-5-7"), "Z5")
-        self.assertEqual(cameras_connected("FD-OD-5-7", "FD-OD-1-3"), 0.80)
+        self.assertEqual(cameras_connected("FD-OD-1-1", "FD-OD-5-3"), 0.80)
 
     def test_main_entrance_all_zone_hunt_convoy_merge_and_role_learner(self):
         from nvr_cameras import CameraRoleLearner, load_camera_registry, save_camera_registry
@@ -1618,11 +1619,11 @@ class TestNvrCameraDiscoveryAndAngle(unittest.TestCase):
         self.assertEqual(normalize_command({})["workers"], 10)
         self.assertEqual(normalize_command({"workers": 20})["workers"], 12)
 
-        # 2. FD-OD-5-8 hunt plan spans ALL zones and merges overlapping multi-car convoys
+        # 2. Inside-hospital entrance (FD-OD-4-6) hunt plan spans ALL zones and merges overlapping multi-car convoys
         q = VehicleHuntQueue()
-        q.add_sighting("1กก1111", "FD-OD-5-8", 1000.0)
-        q.add_sighting("2ขข2222", "FD-OD-5-8", 1040.0)
-        q.add_sighting("3คค3333", "FD-OD-5-8", 1400.0)
+        q.add_sighting("1กก1111", "FD-OD-4-6", 1000.0)
+        q.add_sighting("2ขข2222", "FD-OD-4-6", 1040.0)
+        q.add_sighting("3คค3333", "FD-OD-4-6", 1400.0)
         s2_cams = [
             {"id": "FD-OD-1-3", "ch": 3, "role": "park", "zone": "Z1"},
             {"id": "FD-OD-3-1", "ch": 18, "role": "park", "zone": "Z3"},
@@ -1720,12 +1721,12 @@ class TestNvrCameraDiscoveryAndAngle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             idb = IntelligenceDB(td)
             try:
-                idb.record_transition("FD-OD-5-8", "FD-OD-6-1", 22.0)
-                idb.record_transition("FD-OD-5-8", "FD-OD-2-3", 65.0)
-                topo_w = idb.get_outbound_weights("FD-OD-5-8")
+                idb.record_transition("FD-OD-4-6", "FD-OD-6-1", 22.0)
+                idb.record_transition("FD-OD-4-6", "FD-OD-2-3", 65.0)
+                topo_w = idb.get_outbound_weights("FD-OD-4-6")
                 self.assertIn("FD-OD-6-1", topo_w)
                 q = VehicleHuntQueue()
-                q.add_sighting("1กข1234", "FD-OD-5-8", 1000.0)
+                q.add_sighting("1กข1234", "FD-OD-4-6", 1000.0)
                 cams = [
                     {"id": "FD-OD-1-3", "ch": 3, "role": "park", "zone": "Z1"},
                     {"id": "FD-OD-2-3", "ch": 12, "role": "park", "zone": "Z2"},
@@ -2191,7 +2192,7 @@ class TestBrainSyncAndVault(unittest.TestCase):
             hq = VehicleHuntQueue()
             pushed = []
             cfg = {"nvr_ip": "127.0.0.1", "nvr_user": "admin", "nvr_pass": "x", "rtsp_port": 554, "incoming_only": True}
-            cam_ent = {"id": "FD-OD-5-8", "ch": 33, "role": "plate", "zone": "ลานจอด โซน 5"}
+            cam_ent = {"id": "FD-OD-4-6", "ch": 25, "role": "plate", "zone": "ทางลาดขึ้นลานจอด (โซน 4)"}
             s_dt = datetime(2026, 12, 19, 6, 30, 0)
             e_dt = datetime(2026, 12, 19, 6, 30, 10)
             spa.AGENT_STATE["entrance_triggers"] = 0
@@ -2222,7 +2223,7 @@ class TestBrainSyncAndVault(unittest.TestCase):
             self.assertEqual([f for f in os.listdir(td) if f.endswith("_car.jpg")], [])
 
             # Rule 2: Plate camera (NOT entrance) in plate_person pushes ONLY when plate is confirmed
-            cam_plate = {"id": "FD-OD-1-1", "ch": 1, "role": "plate", "zone": "ลานจอด โซน 1"}
+            cam_plate = {"id": "FD-OD-2-1", "ch": 10, "role": "plate", "zone": "ทางเข้า โซน 2"}
             with patch.object(spa, "open_video_capture", return_value=_FakeCap(6)), \
                  patch.object(spa, "push_to_web", side_effect=lambda _c, ev: pushed.append(ev) or True), \
                  patch.object(spa, "send_heartbeat"), \
@@ -2355,11 +2356,11 @@ class TestBrainSyncAndVault(unittest.TestCase):
 
         # Target-plate filter must KEEP unplated entrance sightings so Stage 2 reads the plate
         hq = VehicleHuntQueue()
-        hq.add_sighting("", "FD-OD-5-8", 1200.0)
-        s2 = [{"id": "FD-OD-1-1", "ch": 1, "role": "plate", "zone": "Z1"}]
+        hq.add_sighting("", "FD-OD-4-6", 1200.0)
+        s2 = [{"id": "FD-OD-2-7", "ch": 16, "role": "park", "zone": "Z2"}]
         plan = hq.build_hunt_plan(s2, 1190.0, 1400.0, target_plate="8794")
         self.assertEqual(len(plan), 1)
-        self.assertEqual(plan[0]["entryCam"], "FD-OD-5-8")
+        self.assertEqual(plan[0]["entryCam"], "FD-OD-4-6")
 
     def test_v215_per_cam_preview_does_not_starve_chase_camera(self):
         from unittest.mock import patch
@@ -2495,13 +2496,13 @@ class TestBrainSyncAndVault(unittest.TestCase):
         from soc_vision_reid import EntrancePairConfirmer, VehicleHuntQueue, cameras_connected
 
         # Graph adjacency matches real hospital route
-        self.assertEqual(cameras_connected("FD-OD-4-6", "FD-OD-3-2"), 0.65)
-        self.assertEqual(cameras_connected("FD-OD-3-2", "FD-OD-1-1"), 0.65)
+        self.assertEqual(cameras_connected("FD-OD-4-6", "FD-OD-3-2"), 0.80)
+        self.assertEqual(cameras_connected("FD-OD-3-2", "FD-OD-1-1"), 0.80)
         self.assertEqual(cameras_connected("FD-OD-5-3", "FD-OD-6-2"), 0.65)
 
         # Stage 2 chase follows exact physical driving route
         hq = VehicleHuntQueue()
-        hq.add_sighting("", "FD-OD-5-8", 1000.0)
+        hq.add_sighting("", "FD-OD-4-6", 1000.0)
         shuffled = [
             {"id": "FD-OD-6-2", "ch": 35, "role": "hybrid", "zone": "Z6"},
             {"id": "FD-OD-1-8", "ch": 8, "role": "park", "zone": "Z1"},
@@ -2657,6 +2658,40 @@ class TestBrainSyncAndVault(unittest.TestCase):
             self.assertEqual(len(parsed), 1)
             self.assertEqual(parsed[0][1], "กข 1234")
             self.assertAlmostEqual(parsed[0][2], 0.96, places=2)
+
+    def test_v220_forward_only_vehicle_first_and_inside_entry(self):
+        import inspect
+        import nvr_cameras as nc
+        import soc_vision_reid as svr
+        spa = self._import_spa()
+
+        # 1) Inside-hospital entry & outside-road exclusion constants
+        self.assertEqual(nc.PINNED_ENTRANCE_CAMS, {"FD-OD-4-6", "FD-OD-1-1"})
+        self.assertEqual(svr.MAIN_ENTRANCE_CAMS, {"FD-OD-4-6", "FD-OD-1-1"})
+        self.assertEqual(nc.OUTSIDE_ROAD_CAMS, {"FD-OD-5-8", "FD-OD-6-2"})
+        self.assertEqual(svr.OUTSIDE_ROAD_CAMS, {"FD-OD-5-8", "FD-OD-6-2"})
+
+        # 2) Vehicle-First -> Parked Door Watch Box class selection
+        self.assertEqual(spa._select_detect_classes("person_only", "park", {}, 100.0), [0])
+        self.assertEqual(spa._select_detect_classes("plate_only", "park", {}, 100.0), [2, 5, 7])
+        # Moving car (stopped 0.5s) -> vehicles only (no person detection)
+        moving = {1: {"saved_car": True, "saved_person": False, "stopped_since": 99.5}}
+        self.assertEqual(spa._select_detect_classes("plate_person", "park", moving, 100.0), [2, 5, 7])
+        # Parked car (stopped 5.0s, no person saved) -> enable person detection on park/hybrid only
+        parked = {1: {"saved_car": True, "saved_person": False, "stopped_since": 95.0}}
+        self.assertEqual(spa._select_detect_classes("plate_person", "park", parked, 100.0), [0, 2, 5, 7])
+        self.assertEqual(spa._select_detect_classes("plate_person", "hybrid", parked, 100.0), [0, 2, 5, 7])
+        self.assertEqual(spa._select_detect_classes("plate_person", "plate", parked, 100.0), [2, 5, 7])
+        # Already captured person or parked > 45s -> back to vehicles only
+        done_car = {1: {"saved_car": True, "saved_person": True, "stopped_since": 95.0}}
+        expired = {1: {"saved_car": True, "saved_person": False, "stopped_since": 40.0}}
+        self.assertEqual(spa._select_detect_classes("plate_person", "park", done_car, 100.0), [2, 5, 7])
+        self.assertEqual(spa._select_detect_classes("plate_person", "park", expired, 100.0), [2, 5, 7])
+
+        # 3) Forward-only playback: no auto-rewind or multi_car_rewind in process_camera
+        src = inspect.getsource(spa.process_camera)
+        self.assertNotIn("multi_car_rewind", src)
+        self.assertNotIn('obs["rewindToTs"]', src)
 
 
 if __name__ == "__main__":
