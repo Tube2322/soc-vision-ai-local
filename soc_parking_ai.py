@@ -902,7 +902,7 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
         if (not has_mot) and frames_read > 3 and (not active_cars) and (not active_persons):
             with status_lock:
                 AGENT_STATE["motion_skipped"] += 1
-            cpu_info = {"maxSpeed": speed_ctrl.speed_cap, "cpuPct": AGENT_STATE.get("cpu_pct", 0.0), "coolSleepSec": 0.0, "changed": False, "reason": ""}
+            cpu_info = {"maxSpeed": speed_ctrl.max_speed, "cpuPct": AGENT_STATE.get("cpu_pct", 0.0), "coolSleepSec": 0.0, "changed": False, "reason": ""}
             persons, person_tracks, cars, car_tracks = [], [], [], []
         else:
             t_inf0 = time.perf_counter()

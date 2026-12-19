@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.1.1-local")
+        self.assertEqual(cn["version"], "2.1.2-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -2285,6 +2285,51 @@ class TestBrainSyncAndVault(unittest.TestCase):
         _, p_tracks, _, c_tracks = spa._extract_detections(res, {}, 1000.0)
         self.assertEqual([t[0] for t in p_tracks], [4])
         self.assertEqual([t[0] for t in c_tracks], [1, 3])
+
+    def test_v212_motion_skip_branch_uses_max_speed(self):
+        from datetime import datetime
+        from unittest.mock import MagicMock, patch
+        import numpy as np
+        spa = self._import_spa()
+
+        class _StaticCap:
+            def __init__(self, total=5):
+                self.i = 0
+                self.total = total
+            def isOpened(self):
+                return True
+            def get(self, _prop):
+                return 1.0
+            def grab(self):
+                return self.i < self.total
+            def read(self):
+                if self.i >= self.total:
+                    return False, None
+                self.i += 1
+                return True, np.zeros((360, 640, 3), dtype=np.uint8)
+            def release(self):
+                pass
+
+        m = MagicMock()
+        r = MagicMock()
+        r.boxes = None
+        m.track.return_value = [r]
+        cfg = {"nvr_ip": "127.0.0.1", "nvr_user": "admin", "nvr_pass": "x", "rtsp_port": 554, "incoming_only": True}
+        cam = {"id": "FD-OD-5-8", "ch": 33, "role": "plate", "zone": "ลานจอด โซน 5"}
+        s_dt = datetime(2026, 12, 19, 6, 30, 0)
+        e_dt = datetime(2026, 12, 19, 6, 30, 10)
+        spa.AGENT_STATE["motion_skipped"] = 0
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(spa, "open_video_capture", return_value=_StaticCap(5)), \
+             patch.object(spa, "send_heartbeat"), \
+             patch.object(spa, "MESH", None), \
+             patch.object(spa, "DEDUP_MEM", None), \
+             patch.object(spa, "ROLE_LEARNER", None):
+            spa.process_camera(
+                cam, cfg, m, None, "playback", "2026-12-19", s_dt, e_dt, td,
+                "06:30", "06:30", count_done=False, mission="plate_person", save_images=False,
+            )
+        self.assertGreaterEqual(spa.AGENT_STATE["motion_skipped"], 1)
 
 
 if __name__ == "__main__":
