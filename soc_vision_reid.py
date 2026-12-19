@@ -2126,6 +2126,26 @@ def _box_iou_xyxy(b1, b2):
     return (inter / denom) if denom > 0.0 else 0.0
 
 
+def frame_has_motion(prev_gray_small, frame_bgr, roi_min_y_norm=0.0, diff_thresh=18, min_changed_ratio=0.0035):
+    """Fast 160x90 grayscale frame-diff pre-filter to skip YOLO on empty static frames."""
+    if cv2 is None or frame_bgr is None or not hasattr(frame_bgr, "shape"):
+        return True, None
+    try:
+        fh = int(frame_bgr.shape[0])
+        y0 = max(0, min(fh - 2, int(fh * max(0.0, float(roi_min_y_norm or 0.0)))))
+        crop = frame_bgr[y0:, :] if y0 > 0 else frame_bgr
+        small = cv2.resize(crop, (160, 90), interpolation=cv2.INTER_AREA)
+        cur_gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+        if prev_gray_small is None or getattr(prev_gray_small, "shape", None) != cur_gray.shape:
+            return True, cur_gray
+        diff = cv2.absdiff(prev_gray_small, cur_gray)
+        changed = int((diff >= int(diff_thresh)).sum())
+        ratio = changed / float(cur_gray.size or 1)
+        return (ratio >= float(min_changed_ratio)), cur_gray
+    except Exception:
+        return True, None
+
+
 class IncomingVehicleFilter:
     """Filter out already-parked stationary vehicles so AI only tracks newly entering cars.
 
@@ -2135,11 +2155,12 @@ class IncomingVehicleFilter:
       `ever_moved=True` and stays tracked even after it stops to park (so Spawn-at-Door still works).
     """
 
-    def __init__(self, enabled=True, cam_role="park", baseline_frames=8, iou_thresh=0.60):
+    def __init__(self, enabled=True, cam_role="park", baseline_frames=8, iou_thresh=0.60, hunt_active=False):
         self.enabled = bool(enabled)
         self.cam_role = str(cam_role or "park").lower()
         self.baseline_frames = max(1, int(baseline_frames))
         self.iou_thresh = float(iou_thresh)
+        self.hunt_active = bool(hunt_active)
         self.tracks = {}
         self.stationary_boxes = []
         self._ignored_tids = set()
@@ -2179,7 +2200,12 @@ class IncomingVehicleFilter:
             cx = (bx1 + bx2) * 0.5
             cy = (by1 + by2) * 0.5
             diag = math.hypot(max(1.0, bx2 - bx1), max(1.0, by2 - by1))
-            move_thresh = max(36.0, diag * 0.24)
+            if self.hunt_active:
+                move_thresh = max(22.0, diag * 0.14)
+                required_hits = 1
+            else:
+                move_thresh = max(36.0, diag * 0.24)
+                required_hits = 2
 
             tr = self.tracks.get(tid)
             if tr is None:
@@ -2214,7 +2240,7 @@ class IncomingVehicleFilter:
                 tr["last_ts"] = ts_f
                 if disp_px >= move_thresh:
                     tr["move_hits"] += 1
-                    if tr["move_hits"] >= 2:
+                    if tr["move_hits"] >= required_hits:
                         tr["ever_moved"] = True
                 elif (not tr["ever_moved"]) and (ts_f - tr["first_ts"]) >= 3.0:
                     tr["is_pre_parked"] = True

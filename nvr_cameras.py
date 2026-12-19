@@ -685,6 +685,21 @@ def parse_isapi_search_windows(xml_bytes, merge_gap_sec=20.0, pad_sec=5.0, min_t
     return merged
 
 
+def split_windows_max_span(windows, max_span_sec=180.0):
+    """Split any (start_ts, end_ts) window longer than max_span_sec into consecutive chunks."""
+    cap = max(30.0, float(max_span_sec or 180.0))
+    out = []
+    for ws, we in windows or []:
+        cur = float(ws)
+        end = float(we)
+        while cur < end:
+            nxt = min(end, cur + cap)
+            if nxt > cur:
+                out.append((cur, nxt))
+            cur = nxt
+    return out
+
+
 def search_nvr_motion_windows(nvr_ip, nvr_user, nvr_pass, ch, start_dt, end_dt, timeout=4.0):
     """Query Hikvision ISAPI ContentMgmt/search for VMD/motion recording segments.
     Returns [] if unsupported, empty, or continuous recording (>=85% coverage) so caller uses normal slices.
@@ -733,7 +748,7 @@ def search_nvr_motion_windows(nvr_ip, nvr_user, nvr_pass, ch, start_dt, end_dt, 
         covered = sum(we - ws for ws, we in windows)
         if covered >= total_span * 0.85:
             return []
-        return windows
+        return split_windows_max_span(windows, max_span_sec=180.0)
     except Exception:
         return []
 

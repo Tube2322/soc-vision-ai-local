@@ -732,7 +732,7 @@
         if (nSubEl) nSubEl.textContent = (nodeObj.hasNvrPass ? '✓ ตั้งรหัส NVR แล้ว (สำรองถาวร)' : '⚠️ ยังไม่ตั้งรหัส NVR');
         var pStEl = q('node-perf-state');
         if (pStEl && effAg) {
-          var ptot = effAg.totalCams || 18;
+          var ptot = effAg.totalCams || ((CAMERAS && CAMERAS.length) || 36);
           var pdone = Math.min(ptot, Number(effAg.doneCams) || 0);
           var ppct = Number(effAg.progressPct) > 0 ? Math.min(100, Number(effAg.progressPct)) : (effAg.state === 'done' ? 100 : Math.round((pdone / Math.max(1, ptot)) * 100));
           pStEl.textContent = pdone + '/' + ptot + ' กล้อง (' + ppct + '%) · พบ ' + (effAg.eventsFound || 0) + ' เคส';
@@ -757,7 +757,7 @@
         }
       }
       if (effAg) {
-        var total = effAg.totalCams || 18;
+        var total = effAg.totalCams || ((CAMERAS && CAMERAS.length) || 36);
         var done = Math.min(total, Number(effAg.doneCams) || 0);
         var pct = Number(effAg.progressPct) > 0 ? Math.min(100, Number(effAg.progressPct)) : (effAg.state === 'done' ? 100 : (total > 0 ? Math.round((done / total) * 100) : 0));
         var camEl = q('status-cam');
@@ -809,7 +809,7 @@
       }
 
       var wallCntEl = q('wall-count');
-      if (wallCntEl && effCamFrames) wallCntEl.textContent = Object.keys(effCamFrames).length + '/18';
+      if (wallCntEl && effCamFrames) wallCntEl.textContent = Object.keys(effCamFrames).length + '/' + ((CAMERAS && CAMERAS.length) || 36);
 
       if (monitorView === 'grid' && effCamFrames) {
         Object.keys(effCamFrames).forEach(function (cid) {
@@ -1852,7 +1852,7 @@
       var effOnline = demoMode ? true : agOnline;
       var effState = effAg ? String(effAg.state || '') : '';
       var agDotColor = !effAg ? '#94a3b8' : effState === 'error' ? 'var(--danger)' : effState === 'done' ? 'var(--ok)' : effOnline ? 'var(--accent)' : 'var(--warn)';
-      var agTotal = effAg && effAg.totalCams ? effAg.totalCams : 18;
+      var agTotal = effAg && effAg.totalCams ? effAg.totalCams : ((CAMERAS && CAMERAS.length) || 36);
       var agDone = effAg ? Math.min(agTotal, Number(effAg.doneCams) || 0) : 0;
       var agPct = effAg && Number(effAg.progressPct) > 0
         ? Math.min(100, Number(effAg.progressPct))
@@ -2127,14 +2127,15 @@
       var cmdAgeSec = agentCommand && agentCommand.createdAt ? Math.max(0, Math.round((Date.now() - Number(agentCommand.createdAt)) / 1000)) : 999999;
       var pbRangeMin = calcRangeMinutes(remoteStart, remoteEnd);
       var watchedCamsCount = Object.keys(effCamFrames).length;
+      var totalCamCount = (CAMERAS && CAMERAS.length) || 36;
 
       html += '<section class="scai-panel">'
         + '<div class="scai-panel-head">'
         + '<div><b style="font-size:14.5px;color:var(--text);">📡 จอสดจากกล้อง NVR6 &amp; รีโมตสั่งงานเครื่องกล้อง</b>'
-        + '<span style="font-size:12px;color:var(--muted);margin-left:8px;">' + (demoMode ? 'กำลังแสดงพรีวิวตัวอย่าง (ทดสอบแถบกรอ + จับตา 18 กล้อง + ตรวจสอบ AI ได้เลย)' : 'AI กรอเร็วเมื่อว่าง · ชะลอ x1 & ย้อนเช็กเมื่อเจอรถ · ตรวจสอบย้อนหลังได้ทุกช็อต') + '</span></div>'
+        + '<span style="font-size:12px;color:var(--muted);margin-left:8px;">' + (demoMode ? ('กำลังแสดงพรีวิวตัวอย่าง (ทดสอบแถบกรอ + จับตา ' + totalCamCount + ' กล้อง + ตรวจสอบ AI ได้เลย)') : 'AI กรอเร็วเมื่อว่าง · ชะลอ x1 & ย้อนเช็กเมื่อเจอรถ · ตรวจสอบย้อนหลังได้ทุกช็อต') + '</span></div>'
         + '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">'
         + '<button type="button" class="scai-btn ' + (monitorView === 'single' ? 'primary' : '') + '" data-scai="monitor-view" data-view="single" style="min-height:29px;padding:0 10px;">📺 จอหลัก + แถบกรอ</button>'
-        + '<button type="button" class="scai-btn ' + (monitorView === 'grid' ? 'primary' : '') + '" data-scai="monitor-view" data-view="grid" style="min-height:29px;padding:0 10px;">🔲 จับตาดูครบ 18 กล้อง (<span data-scai-live="wall-count">' + watchedCamsCount + '/18</span>)</button>'
+        + '<button type="button" class="scai-btn ' + (monitorView === 'grid' ? 'primary' : '') + '" data-scai="monitor-view" data-view="grid" style="min-height:29px;padding:0 10px;">🔲 จับตาดูครบ ' + totalCamCount + ' กล้อง (<span data-scai-live="wall-count">' + watchedCamsCount + '/' + totalCamCount + '</span>)</button>'
         + (lf && lf.img && monitorView === 'single' ? '<button type="button" class="scai-btn soft" data-scai="zoom-live" style="min-height:29px;padding:0 10px;">🔍 ขยายจอ</button>' : '')
         + '</div></div>';
 
@@ -2578,10 +2579,10 @@
       }
       html += '</section>';
 
-      /* 3. 18-Camera Visual Map */
+      /* Dynamic Camera Visual Map */
       html += '<section class="scai-panel">'
         + '<div class="scai-panel-head">'
-        + '<div><b style="font-size:14px;color:var(--text);">📡 ผังกล้องทั้ง 18 ตัว · NVR6 (' + NVR_IP + ')</b>'
+        + '<div><b style="font-size:14px;color:var(--text);">📡 ผังกล้องทั้ง ' + totalCamCount + ' ตัว · NVR6 (' + NVR_IP + ')</b>'
         + '<span style="font-size:12px;color:var(--muted);margin-left:8px;">คลิกชื่อกล้องเพื่อกรองดูเฉพาะภาพที่พบจากจุดนั้น</span></div>'
         + (activeCam ? ('<button type="button" class="scai-btn soft" data-scai="clear-cam" style="min-height:28px;padding:0 10px;font-size:11.5px;">✕ ล้างตัวกรองกล้อง (' + escapeHtml(camWithCh(activeCam)) + ')</button>') : '')
         + '</div>'

@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.0.2-local")
+        self.assertEqual(cn["version"], "2.1.0-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -2024,6 +2024,227 @@ class TestBrainSyncAndVault(unittest.TestCase):
                             rf"if\s*\(\s*{_re.escape(var_name)}\s*\)",
                             msg=f"Unguarded {var_name}.addEventListener for missing #{elem_id}",
                         )
+
+    def test_v210_split_windows_max_span_chunks_40min(self):
+        from nvr_cameras import split_windows_max_span
+
+        chunks = split_windows_max_span([(1000.0, 3400.0)], max_span_sec=180.0)
+        self.assertEqual(len(chunks), 14)  # 2400s / 180s = 13.33 -> 14 chunks
+        self.assertAlmostEqual(chunks[0][0], 1000.0)
+        self.assertAlmostEqual(chunks[-1][1], 3400.0)
+        for ws, we in chunks:
+            self.assertGreater(we, ws)
+            self.assertLessEqual(we - ws, 180.0 + 1e-6)
+
+    def test_v210_frame_has_motion_and_roi_crop(self):
+        import numpy as np
+        from soc_vision_reid import frame_has_motion
+
+        base = np.zeros((360, 640, 3), dtype=np.uint8)
+        mot0, g0 = frame_has_motion(None, base, roi_min_y_norm=0.28)
+        self.assertTrue(mot0)  # First frame always runs
+
+        mot1, g1 = frame_has_motion(g0, base, roi_min_y_norm=0.28)
+        self.assertFalse(mot1)  # Identical static frame skipped
+
+        # Motion ONLY on outside public road (y < 0.28 * 360 = 100) must be ignored
+        top_only = base.copy()
+        top_only[10:60, 100:260] = 220
+        mot_top, _ = frame_has_motion(g1, top_only, roi_min_y_norm=0.28)
+        self.assertFalse(mot_top)
+
+        # Car entering hospital ramp ROI (y >= 100) triggers motion
+        roi_car = base.copy()
+        roi_car[180:290, 220:380] = 220
+        mot_roi, _ = frame_has_motion(g1, roi_car, roi_min_y_norm=0.28)
+        self.assertTrue(mot_roi)
+
+    def _import_spa(self):
+        import types
+        from unittest.mock import MagicMock, patch
+        fake_torch = types.ModuleType("torch")
+        fake_ultra = types.ModuleType("ultralytics")
+        fake_ultra.YOLO = MagicMock()
+        stub = {}
+        if "torch" not in sys.modules:
+            stub["torch"] = fake_torch
+        if "ultralytics" not in sys.modules:
+            stub["ultralytics"] = fake_ultra
+        with patch.dict(sys.modules, stub):
+            import soc_parking_ai as spa
+        return spa
+
+    def test_v210_extract_detections_without_track_id_and_conf_thresholds(self):
+        from unittest.mock import MagicMock
+        spa = self._import_spa()
+
+        class _Arr:
+            def __init__(self, data):
+                self._data = data
+            def tolist(self):
+                return self._data
+            def int(self):
+                return self
+
+        boxes = MagicMock()
+        boxes.xyxy = _Arr([
+            [100, 100, 260, 220],  # car conf 0.30 (keep)
+            [300, 150, 340, 260],  # person conf 0.35 (drop < 0.40)
+            [400, 150, 440, 260],  # person conf 0.55 (keep)
+        ])
+        boxes.cls = _Arr([2, 0, 0])
+        boxes.conf = _Arr([0.30, 0.35, 0.55])
+        boxes.id = None  # ByteTrack returned no IDs
+        res = MagicMock()
+        res.boxes = boxes
+
+        fb = {}
+        persons, p_tracks, cars, c_tracks = spa._extract_detections(res, fb, 1000.0)
+        self.assertEqual(len(c_tracks), 1)
+        self.assertLess(c_tracks[0][0], 0)  # assigned negative fallback ID
+        self.assertEqual(len(p_tracks), 1)
+        self.assertLess(p_tracks[0][0], 0)
+
+        # Next frame shifted slightly keeps the SAME fallback negative ID
+        boxes.xyxy = _Arr([
+            [120, 105, 280, 225],
+            [300, 150, 340, 260],
+            [405, 150, 445, 260],
+        ])
+        _, p_tracks2, _, c_tracks2 = spa._extract_detections(res, fb, 1000.8)
+        self.assertEqual(c_tracks2[0][0], c_tracks[0][0])
+        self.assertEqual(p_tracks2[0][0], p_tracks[0][0])
+
+    def test_v210_incoming_filter_hunt_active_accepts_first_move(self):
+        from soc_vision_reid import IncomingVehicleFilter
+
+        filt = IncomingVehicleFilter(enabled=True, cam_role="park", baseline_frames=1, hunt_active=True)
+        # Frame 1 establishes baseline empty scene
+        filt.filter_tracks([], 1, 1000.0)
+        # Frame 2 sees newly arrived car
+        kept1, _ = filt.filter_tracks([(7, [100, 100, 260, 200], 2)], 2, 1001.0)
+        self.assertEqual(len(kept1), 0)  # not moved yet
+        # Frame 3 car moves >= 0.14 * diag (~27px) -> accepted immediately with required_hits=1
+        kept2, _ = filt.filter_tracks([(7, [135, 100, 295, 200], 2)], 3, 1002.0)
+        self.assertEqual(len(kept2), 1)
+        self.assertEqual(kept2[0][0], 7)
+
+    def test_v210_capture_rules_entrance_trigger_only_and_confirmed_plate(self):
+        from datetime import datetime
+        from unittest.mock import MagicMock, patch
+        import numpy as np
+        spa = self._import_spa()
+        from soc_vision_reid import VehicleHuntQueue
+
+        class _Arr:
+            def __init__(self, data):
+                self._data = data
+            def tolist(self):
+                return self._data
+            def int(self):
+                return self
+
+        def _fake_model_for_frames(car_boxes):
+            m = MagicMock()
+            seq = []
+            for cb in car_boxes:
+                boxes = MagicMock()
+                boxes.xyxy = _Arr([cb])
+                boxes.cls = _Arr([2])
+                boxes.conf = _Arr([0.85])
+                boxes.id = _Arr([101])
+                r = MagicMock()
+                r.boxes = boxes
+                seq.append([r])
+            m.track.side_effect = lambda *a, **kw: seq.pop(0) if len(seq) > 1 else seq[0]
+            return m
+
+        class _FakeCap:
+            def __init__(self, total=6):
+                self.i = 0
+                self.total = total
+            def isOpened(self):
+                return True
+            def get(self, _prop):
+                return 1.0  # 1 fps -> skip_count = 0 so every read frame is evaluated
+            def grab(self):
+                if self.i >= self.total:
+                    return False
+                self.i += 1
+                return True
+            def read(self):
+                if self.i >= self.total:
+                    return False, None
+                self.i += 1
+                img = np.full((360, 640, 3), 25 + 25 * self.i, dtype=np.uint8)
+                return True, img
+            def release(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            hq = VehicleHuntQueue()
+            pushed = []
+            cfg = {"nvr_ip": "127.0.0.1", "nvr_user": "admin", "nvr_pass": "x", "rtsp_port": 554, "incoming_only": True}
+            cam_ent = {"id": "FD-OD-5-8", "ch": 33, "role": "plate", "zone": "ลานจอด โซน 5"}
+            s_dt = datetime(2026, 12, 19, 6, 30, 0)
+            e_dt = datetime(2026, 12, 19, 6, 30, 10)
+            spa.AGENT_STATE["entrance_triggers"] = 0
+            spa.AGENT_STATE["events_found"] = 0
+            moving_rtl = [
+                [420, 150, 580, 260],
+                [350, 150, 510, 260],
+                [280, 150, 440, 260],
+                [210, 150, 370, 260],
+            ]
+
+            # Rule 1: FD-OD-5-8 in plate_person triggers hunt_queue, NEVER writes car jpg or pushes to web
+            with patch.object(spa, "open_video_capture", return_value=_FakeCap(6)), \
+                 patch.object(spa, "push_to_web", side_effect=lambda _c, ev: pushed.append(ev) or True), \
+                 patch.object(spa, "send_heartbeat"), \
+                 patch.object(spa, "read_plate", return_value=("", 0, "")), \
+                 patch.object(spa, "MESH", None), \
+                 patch.object(spa, "DEDUP_MEM", None), \
+                 patch.object(spa, "ROLE_LEARNER", None):
+                spa.process_camera(
+                    cam_ent, cfg, _fake_model_for_frames(moving_rtl), None,
+                    "playback", "2026-12-19", s_dt, e_dt, td, "06:30", "06:30",
+                    count_done=False, mission="plate_person", hunt_queue=hq, save_images=True,
+                )
+            self.assertEqual(spa.AGENT_STATE["entrance_triggers"], 1)
+            self.assertEqual(len(hq.get_summary()["items"]), 1)
+            self.assertEqual(len(pushed), 0)
+            self.assertEqual([f for f in os.listdir(td) if f.endswith("_car.jpg")], [])
+
+            # Rule 2: Plate camera (NOT entrance) in plate_person pushes ONLY when plate is confirmed
+            cam_plate = {"id": "FD-OD-1-1", "ch": 1, "role": "plate", "zone": "ลานจอด โซน 1"}
+            with patch.object(spa, "open_video_capture", return_value=_FakeCap(6)), \
+                 patch.object(spa, "push_to_web", side_effect=lambda _c, ev: pushed.append(ev) or True), \
+                 patch.object(spa, "send_heartbeat"), \
+                 patch.object(spa, "read_plate", return_value=("", 0, "")), \
+                 patch.object(spa, "MESH", None), \
+                 patch.object(spa, "DEDUP_MEM", None), \
+                 patch.object(spa, "ROLE_LEARNER", None):
+                spa.process_camera(
+                    cam_plate, cfg, _fake_model_for_frames(moving_rtl), None,
+                    "playback", "2026-12-19", s_dt, e_dt, td, "06:30", "06:30",
+                    count_done=False, mission="plate_person", save_images=True,
+                )
+            self.assertEqual(len(pushed), 0)  # unconfirmed plate must NOT be pushed
+
+            with patch.object(spa, "open_video_capture", return_value=_FakeCap(6)), \
+                 patch.object(spa, "push_to_web", side_effect=lambda _c, ev: pushed.append(ev) or True), \
+                 patch.object(spa, "send_heartbeat"), \
+                 patch.object(spa, "read_plate", return_value=("กข 1234", 92, "Toyota")), \
+                 patch.object(spa, "MESH", None), \
+                 patch.object(spa, "DEDUP_MEM", None), \
+                 patch.object(spa, "ROLE_LEARNER", None):
+                spa.process_camera(
+                    cam_plate, cfg, _fake_model_for_frames(moving_rtl), None,
+                    "playback", "2026-12-19", s_dt, e_dt, td, "06:30", "06:30",
+                    count_done=False, mission="plate_person", save_images=True,
+                )
+            self.assertEqual(len(pushed), 1)
+            self.assertEqual(pushed[0]["plate"], "กข 1234")
 
 
 if __name__ == "__main__":
