@@ -705,7 +705,7 @@ class TestLocalHttpServer(unittest.TestCase):
         self.assertEqual(ls_res["aiDecisions"][-1]["action"], "rewind_slow")
         cn = ls_res.get("cameraNode")
         self.assertIsInstance(cn, dict)
-        self.assertEqual(cn["version"], "2.1.7-local")
+        self.assertEqual(cn["version"], "2.1.8-local")
         va = (ls_res.get("agentStatus") or {}).get("verifyAudit")
         self.assertIsInstance(va, dict)
         self.assertEqual(va["state"], "verified")
@@ -2530,6 +2530,63 @@ class TestBrainSyncAndVault(unittest.TestCase):
         self.assertIsNone(pc.record("FD-OD-5-8", 1015.0))
         # Forward order (FD-OD-5-8 then FD-OD-5-7 within 45s) confirms entry
         self.assertIsNotNone(pc.record("FD-OD-5-7", 1028.0))
+
+    def test_v218_exit_vs_boarding_edge_walkin_and_strict_reid(self):
+        car_box = (180, 140, 320, 220)  # 140x80 on 640x360
+        # 1) Only 1 frame seen -> wait for motion proof
+        ok1, c1 = check_spawn_at_door(
+            car_box, 10.0, 3.0, (315, 130, 345, 215), (305, 130, 335, 215), 14.0,
+            car_stopped_since=12.0, frame_wh=(640, 360), person_seen=1,
+        )
+        self.assertFalse(ok1)
+        self.assertEqual(c1, "wait_motion_proof")
+
+        # 2) Boarding person walking TOWARD the car -> rejected
+        ok2, c2 = check_spawn_at_door(
+            car_box, 10.0, 3.0, (300, 130, 330, 215), (318, 130, 348, 215), 14.0,
+            car_stopped_since=12.0, frame_wh=(640, 360), person_seen=3,
+        )
+        self.assertFalse(ok2)
+        self.assertEqual(c2, "boarding_car_rejected")
+
+        # 3) Person entering from left frame edge while car is away from edge -> rejected
+        edge_car = (15, 140, 155, 220)
+        ok3, c3 = check_spawn_at_door(
+            edge_car, 10.0, 3.0, (12, 130, 42, 215), (2, 130, 32, 215), 14.0,
+            car_stopped_since=12.0, frame_wh=(640, 360), person_seen=3,
+        )
+        self.assertFalse(ok3)
+        self.assertEqual(c3, "edge_walkin_rejected")
+
+        # 4) Tiny distant person behind car -> rejected
+        ok4, c4 = check_spawn_at_door(
+            car_box, 10.0, 3.0, (240, 125, 250, 145), (240, 125, 250, 145), 14.0,
+            car_stopped_since=12.0, frame_wh=(640, 360), person_seen=3,
+        )
+        self.assertFalse(ok4)
+        self.assertIn(c4, ("scale_mismatch", "behind_car_rejected"))
+
+        # 5) Real driver exiting parked car and stepping away -> accepted
+        ok5, c5 = check_spawn_at_door(
+            car_box, 10.0, 3.0, (320, 130, 350, 215), (305, 130, 335, 215), 14.0,
+            car_stopped_since=12.0, frame_wh=(640, 360), person_seen=3,
+        )
+        self.assertTrue(ok5)
+        self.assertEqual(c5, "spawn_at_door_parked")
+
+        # 6) Re-ID color/type veto & pass-through exit state
+        car_crop = np.zeros((80, 120, 3), dtype=np.uint8)
+        car_crop[:, :, :] = (200, 200, 200)
+        with tempfile.TemporaryDirectory() as td:
+            mesh = CooperativeMesh(os.path.join(td, "mem.db"), use_deep=False)
+            try:
+                j1 = mesh.report_vehicle("FD-OD-1-1", "Z1", "plate", 1000.0, "กข 1111", 92, "เก๋ง", "ขาว", car_crop)
+                j_other = mesh.report_vehicle("FD-OD-2-7", "Z2", "park", 1015.0, "", 0, "กระบะ", "ดำ", car_crop)
+                self.assertNotEqual(j1["vehicle_key"], j_other["vehicle_key"])
+                j_exit = mesh.report_vehicle("FD-OD-6-2", "Z6", "hybrid", 1060.0, "กข 1111", 92, "เก๋ง", "ขาว", car_crop)
+                self.assertEqual(j_exit["state"], "exited_no_park")
+            finally:
+                mesh.memory_db.close()
 
 
 if __name__ == "__main__":

@@ -378,6 +378,33 @@ def norm_plate(raw):
 
 
 MAIN_ENTRANCE_CAMS = {"FD-OD-5-8", "FD-OD-5-7"}
+EXIT_CAMS = {"FD-OD-6-2", "FD-OD-5-3"}
+
+
+def _colors_compatible(c1, c2):
+    a, b = str(c1 or "").strip(), str(c2 or "").strip()
+    if not a or not b or a == "ไม่ทราบ" or b == "ไม่ทราบ" or a == b:
+        return True
+    pair = {a, b}
+    return pair in ({"ขาว", "เงิน"}, {"เทา", "เงิน"}, {"เทา", "ดำ"})
+
+
+def _base_vtype(t):
+    s = str(t or "")
+    for cat in ("กระบะ", "SUV", "ตู้", "บัส", "บรรทุก", "เก๋ง"):
+        if cat in s:
+            return cat
+    return ""
+
+
+def _vtypes_compatible(t1, t2):
+    a, b = _base_vtype(t1), _base_vtype(t2)
+    if not a or not b or a == b:
+        return True
+    pair = {a, b}
+    if pair in ({"เก๋ง", "SUV"}, {"กระบะ", "SUV"}, {"ตู้", "SUV"}, {"ตู้", "บัส"}, {"กระบะ", "บรรทุก"}):
+        return True
+    return False
 
 
 def cameras_connected(cam_a, cam_b):
@@ -429,15 +456,29 @@ def _box_overlap(a, b, pad=45):
     return not (a[2] + pad < b[0] or b[2] + pad < a[0] or a[3] + pad < b[1] or b[3] + pad < a[1])
 
 
-def check_spawn_at_door(car_box, car_t0, car_stopped_sec, person_box, person_first_box, person_first_ts, pad_now=None, pad_origin=None, car_stopped_since=None):
+def check_spawn_at_door(car_box, car_t0, car_stopped_sec, person_box, person_first_box, person_first_ts, pad_now=None, pad_origin=None, car_stopped_since=None, frame_wh=None, person_seen=None):
     """Strict Spawn-at-Door proof:
-    Person must currently touch the car's door zone AND have FIRST appeared at/inside
-    the car's door zone after the car stopped/parked — rejects passersby from aisles/sidewalks.
+    Person must currently touch the car's door zone, have FIRST appeared at/inside
+    the car's door zone after the car stopped/parked, not enter from a frame border,
+    pass scale/ground-plane sanity, and be stepping AWAY from the car (not boarding).
     """
     if float(car_stopped_sec) < 2.0:
         return False, "car_not_parked"
     if car_stopped_since is not None and float(person_first_ts) < float(car_stopped_since) - 0.5:
         return False, "passerby_before_stop"
+    if frame_wh and person_first_box:
+        fw, fh = float(frame_wh[0]), float(frame_wh[1])
+        px1, py1, px2, py2 = [float(v) for v in person_first_box]
+        cx1, cy1, cx2, cy2 = [float(v) for v in car_box]
+        m = 14.0
+        if (px1 <= m and cx1 > m) or (py1 <= m and cy1 > m) or (px2 >= fw - m and cx2 < fw - m) or (py2 >= fh - m and cy2 < fh - m):
+            return False, "edge_walkin_rejected"
+    car_h = max(1.0, float(car_box[3]) - float(car_box[1]))
+    p_h = max(1.0, float(person_box[3]) - float(person_box[1]))
+    if p_h < car_h * 0.28 or p_h > car_h * 2.4:
+        return False, "scale_mismatch"
+    if float(person_box[3]) < float(car_box[1]) + car_h * 0.15:
+        return False, "behind_car_rejected"
     car_w = max(1.0, float(car_box[2]) - float(car_box[0]))
     eff_pad_now = min(22, max(8, int(car_w * 0.14))) if pad_now is None else pad_now
     eff_pad_origin = min(14, max(4, int(car_w * 0.08))) if pad_origin is None else pad_origin
@@ -447,6 +488,21 @@ def check_spawn_at_door(car_box, car_t0, car_stopped_sec, person_box, person_fir
         return False, "passerby_rejected"
     if float(person_first_ts) < float(car_t0) - 1.5:
         return False, "passerby_rejected"
+    if person_seen is not None:
+        if int(person_seen) < 2:
+            return False, "wait_motion_proof"
+        car_cx = (float(car_box[0]) + float(car_box[2])) * 0.5
+        car_cy = (float(car_box[1]) + float(car_box[3])) * 0.5
+        p_fx = (float(person_first_box[0]) + float(person_first_box[2])) * 0.5
+        p_fy = (float(person_first_box[1]) + float(person_first_box[3])) * 0.5
+        p_nx = (float(person_box[0]) + float(person_box[2])) * 0.5
+        p_ny = (float(person_box[1]) + float(person_box[3])) * 0.5
+        d_first = math.hypot(p_fx - car_cx, p_fy - car_cy)
+        d_now = math.hypot(p_nx - car_cx, p_ny - car_cy)
+        if d_now < d_first - 4.0:
+            return False, "boarding_car_rejected"
+        if d_now < d_first + 3.0:
+            return False, "not_exiting_away"
     return True, "spawn_at_door_parked"
 
 
@@ -963,17 +1019,24 @@ class CooperativeMesh:
             # 2) Visual Re-ID + Camera Graph + Vehicle Type/Color match across active journeys
             if not best_key and car_emb:
                 for k, j in self.active_journeys.items():
+                    if j.get("state") == "exited_no_park":
+                        continue
                     dt = ev_ts - float(j.get("last_ts", 0))
                     if dt < -5.0 or dt > 240.0:
                         continue
                     emb_sim = cosine_sim(car_emb, j.get("car_emb") or [])
-                    if emb_sim < 0.58:
+                    if emb_sim < 0.68:
                         continue
-                    g_bonus = cameras_connected(j.get("last_cam", ""), cam_id)
+                    if not _colors_compatible(v_color, j.get("v_color", "")) or not _vtypes_compatible(v_type, j.get("v_type", "")):
+                        continue
+                    last_cam = j.get("last_cam", "")
+                    g_bonus = cameras_connected(last_cam, cam_id)
+                    if last_cam in HOSPITAL_ROUTE_RANK and cam_id in HOSPITAL_ROUTE_RANK and HOSPITAL_ROUTE_RANK[cam_id] < HOSPITAL_ROUTE_RANK[last_cam]:
+                        g_bonus *= 0.70
                     t_bonus = 1.0 if (v_type and j.get("v_type") and v_type == j["v_type"]) else 0.4
                     c_bonus = 1.0 if (v_color and j.get("v_color") and v_color == j["v_color"]) else 0.3
                     score = 0.50 * emb_sim + 0.25 * g_bonus + 0.15 * t_bonus + 0.10 * c_bonus
-                    if score >= 0.62 and score > best_score:
+                    if score >= 0.70 and score > best_score:
                         best_key = k
                         best_score = score
                         best_reason = f"Re-ID ภาพรถ {int(round(emb_sim * 100))}% + ผังกล้องต่อเนื่อง"
@@ -982,10 +1045,12 @@ class CooperativeMesh:
             recalled = None
             if not best_key and not p_norm and car_emb:
                 recalled = self.memory_db.search_memory(car_emb, v_type=v_type, v_color=v_color, min_sim=0.72)
-                if recalled:
+                if recalled and _colors_compatible(v_color, recalled.get("vehicle_color", "")) and _vtypes_compatible(v_type, recalled.get("vehicle_type", "")):
                     best_key = recalled["vehicle_key"]
                     best_score = recalled["sim"]
                     best_reason = f"จำรถเดิมจากความจำ AI ({int(round(recalled['sim'] * 100))}%)"
+                else:
+                    recalled = None
 
             match_pct = int(round(best_score * 100)) if best_score > 0 else 0
 
@@ -1015,7 +1080,10 @@ class CooperativeMesh:
                 j["match_score"] = max(int(j.get("match_score") or 0), match_pct)
                 if best_reason:
                     j["match_reason"] = best_reason
-                j["state"] = "parked" if role == "park" else "tracking"
+                if cam_id in EXIT_CAMS and j.get("state") != "exited_driver":
+                    j["state"] = "exited_no_park"
+                else:
+                    j["state"] = "parked" if role == "park" else "tracking"
                 vkey, visits = self.memory_db.remember_vehicle(
                     j["plate"], j["v_type"], j["v_color"], j["car_emb"],
                     cam_id, j["zone"], j["route"], ev_ts, matched_key=best_key, role=role, match_score=j["match_score"],

@@ -640,6 +640,8 @@ def read_plate(reader, frame, box, plate_locator=None):
     crop = frame[py1:min(h, y2), px1:px2]
     if crop.size == 0:
         return "", 0, ""
+    if crop.shape[1] < 240:
+        crop = enhance_plate_crop(crop)
     with ocr_lock:
         results = reader.readtext(crop)
     return _parse_ocr_results(results)
@@ -966,10 +968,15 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
             AGENT_STATE["speed_mode"] = speed_ctrl.mode
             AGENT_STATE["ai_reason"] = cpu_info["reason"] if cpu_info["changed"] else obs["reason"]
 
-        # Track every person's first_seen_box & first_seen_ts for Spawn-at-Door proof
+        # Track every person's first_seen_box, first_seen_ts & frame count for strict Spawn-at-Door proof
         for ptid, pbox in person_tracks:
             if ptid not in active_persons:
-                active_persons[ptid] = {"t0": sim_ts, "first_box": list(pbox), "saved": False}
+                active_persons[ptid] = {"t0": sim_ts, "first_box": list(pbox), "last_box": list(pbox), "seen": 1, "last_ts": sim_ts, "saved": False}
+            else:
+                pst = active_persons[ptid]
+                pst["last_box"] = list(pbox)
+                pst["seen"] = int(pst.get("seen", 1)) + 1
+                pst["last_ts"] = sim_ts
 
         plates_by_tid = {tid: bool(st.get("plate")) for tid, st in active_cars.items()}
         car_labels_by_tid = {tid: (f"REID {st.get('match_score')}%" if st.get("match_score") else ("OK" if st.get("plate") else "")) for tid, st in active_cars.items()}
@@ -1136,9 +1143,21 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
             stopped_sec = max(0.0, sim_ts - st["stopped_since"])
             elapsed = sim_ts - st["t0"]
 
-            # 1) Plate capture + Cooperative Mesh Re-ID registration
+            # 1) Plate capture + Cooperative Mesh Re-ID registration (with multi-frame OCR retry if plate still blank)
             need_sec = 0.0 if (mission == "plate_only" or is_entrance_or_plate) else 1.2
-            if not st["saved_car"] and elapsed >= need_sec:
+            can_retry_ocr = (
+                bool(st.get("saved_car"))
+                and (not st.get("ocr_in_flight"))
+                and (not is_pinned_entrance)
+                and cam["role"] in ("plate", "hybrid")
+                and (mission in ("plate_only", "plate_person"))
+                and (not _norm_plate(st.get("plate", "")))
+                and int(st.get("ocr_retries", 0)) < 2
+                and (sim_ts - float(st.get("last_ocr_ts", 0.0))) >= 0.8
+            )
+            if (not st["saved_car"] and elapsed >= need_sec) or can_retry_ocr:
+                if can_retry_ocr:
+                    st["ocr_retries"] = int(st.get("ocr_retries", 0)) + 1
                 should_ocr = (mission == "plate_only") or (cam["role"] in ("plate", "hybrid"))
                 bx1, by1, bx2, by2 = [int(v) for v in box]
                 car_crop = frame[max(0, by1):min(fh, by2), max(0, bx1):min(fw, bx2)]
@@ -1148,6 +1167,8 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                 # Non-blocking async OCR + Rule 2 Shot #1 emit for non-entrance plate/hybrid cameras
                 async_ocr = bool(should_ocr and (not is_pinned_entrance) and (mission in ("plate_only", "plate_person")) and cam["role"] in ("plate", "hybrid"))
                 if async_ocr:
+                    st["last_ocr_ts"] = sim_ts
+                    st["ocr_in_flight"] = True
                     frame_snap = frame.copy()
                     box_snap = list(box)
                     sim_ts_snap = float(sim_ts)
@@ -1196,6 +1217,7 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                         _res_mr = _j.get("match_reason", "") if _j else ""
                         _res_vc = int(_j.get("visit_count") or 1) if _j else 1
                         _res_vk = _j["vehicle_key"] if _j else ""
+                        _st["ocr_in_flight"] = False
                         _st.update({
                             "saved_car": True, "ts": _ts, "ts_tag": _ttag,
                             "plate": _res_plate, "conf": _res_conf, "entry_cam": _res_entry,
@@ -1444,6 +1466,8 @@ def process_camera(cam, cfg, model, reader, mode, date_str, start_dt, end_dt, ou
                     ok_spawn, proof_code = check_spawn_at_door(
                         box, st["t0"], stopped_sec, pbox, pst["first_box"], pst["t0"],
                         car_stopped_since=st["stopped_since"],
+                        frame_wh=(fw, fh),
+                        person_seen=pst.get("seen", 1),
                     )
                     if ok_spawn:
                         exiting_pbox = pbox
